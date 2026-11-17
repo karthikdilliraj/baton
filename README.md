@@ -7,10 +7,16 @@ OpenAI-compatible API (configured for Alibaba Token Plan / Qwen via `.env`).
 ## Run
 
 ```bash
-npm start                     # interactive REPL
-npm start -- "your prompt"    # one-shot
+npm start                              # interactive REPL (streaming)
+npm start -- "your prompt"             # one-shot
+npm start -- --no-stream "prompt"      # non-streaming mode
+npm start -- --session work "prompt"   # persistent session (.sessions/work.json)
+npm test                               # offline tests, no API key needed
 npm run typecheck
 ```
+
+REPL commands: `exit`, `reset` (clear history). Sessions auto-save after every
+turn and restore on startup; `--session` names are restricted to `[a-zA-Z0-9_-]`.
 
 ## Architecture
 
@@ -29,6 +35,7 @@ tools.ts  makeTools(workdir): read_file, write_file, list_dir, shell
             paths confined to the workspace; shell has a 30s timeout
 
 context.ts  estimate / trim / compact — keeps history within a token budget
+session.ts  save/load conversations as validated JSON (.sessions/<name>.json)
 ```
 
 Design choices:
@@ -40,6 +47,12 @@ Design choices:
   instead of crashing, so the model can recover.
 - **Step limit** — `turn()` stops after 10 model round-trips per user turn.
 - **Failed turns roll back** — history is restored to its pre-turn state on error.
+- **Streaming** — `llm.stream()` parses SSE, yields text deltas live, and
+  reassembles tool calls from indexed fragments. The loop takes any `ModelCall`
+  (generator yielding chunks, returning the final message), so streaming and
+  non-streaming share one code path.
+- **Testable** — the model call is injectable; `test/` runs the whole harness
+  offline against a scripted model.
 
 ## Context management
 
@@ -66,10 +79,13 @@ The REPL prints the estimated context size after each turn.
 3. Agent loop + first tool (`current_time`)
 4. Real tools + guardrails, one-shot mode
 5. Context management: estimate, trim, compact, sliding window
+6. Injectable model call + offline test suite
+7. SSE streaming with tool-call fragment assembly
+8. Persistent sessions with validated save/load
 
 ## Ideas for next steps
 
-- Streaming responses (SSE) for live token output
-- Offline tests with a scripted fake model
 - More tools: web fetch, grep, git
-- Conversation save/load
+- Token-accurate counting (provider usage fields) instead of estimates
+- Parallel tool execution within a step
+- A permission prompt before dangerous shell commands
