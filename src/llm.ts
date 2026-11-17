@@ -4,7 +4,8 @@
 export type ToolCall = { id: string; name: string; args: string };
 
 export type Message =
-  | { role: "system" | "user"; content: string }
+  | { role: "system"; content: string }
+  | { role: "user"; content: string; summary?: true } // summary = compaction artifact, never dropped
   | { role: "assistant"; content: string | null; toolCalls?: ToolCall[] }
   | { role: "tool"; toolCallId: string; content: string };
 

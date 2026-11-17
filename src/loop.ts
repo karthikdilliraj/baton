@@ -1,5 +1,6 @@
 // Step 3: the agent loop, as an async generator.
 // It yields events as things happen; the caller decides how to display them.
+import { trimToolResults } from "./context.js";
 import { complete, type Message, type ToolDef } from "./llm.js";
 
 export interface Tool {
@@ -32,6 +33,10 @@ export async function* turn(
   maxSteps = 10,
 ): AsyncGenerator<Event> {
   for (let step = 0; step < maxSteps; step++) {
+    // Cheap context defense: clip tool results from earlier turns, keep this turn's intact.
+    const lastUser = history.map((m) => m.role).lastIndexOf("user");
+    trimToolResults(history, lastUser === -1 ? history.length : lastUser);
+
     const reply = await complete(history, tools.map((t) => t.def));
     history.push(reply);
 

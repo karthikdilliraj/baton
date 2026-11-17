@@ -1,7 +1,8 @@
-// Step 4: full tool set + one-shot mode.
+// Step 5: context management between turns + rollback on failed turns.
 //   npm start                  → REPL
 //   npm start -- "prompt"      → run once and exit
 import readline from "node:readline";
+import { defaultContextOptions, estimateTokens, manageContext } from "./context.js";
 import type { Message } from "./llm.js";
 import { turn, type Tool } from "./loop.js";
 import { makeTools } from "./tools.js";
@@ -31,6 +32,7 @@ const history: Message[] = [
 ];
 
 async function runTurn(input: string): Promise<void> {
+  const mark = history.length; // rollback point if the turn fails
   history.push({ role: "user", content: input });
   try {
     for await (const ev of turn(history, tools)) {
@@ -39,7 +41,12 @@ async function runTurn(input: string): Promise<void> {
       else if (ev.kind === "say") console.log(ev.text);
       else console.log(`\n${ev.text}\n`);
     }
+    const { compacted, dropped } = await manageContext(history, defaultContextOptions);
+    if (compacted) console.log("(context: older turns compacted into a summary)");
+    if (dropped > 0) console.log(`(context: dropped ${dropped} old turn(s) to fit the budget)`);
+    console.log(`(context: ~${estimateTokens(history)} tokens)\n`);
   } catch (err) {
+    history.length = mark; // forget the failed turn entirely so retry starts clean
     console.error(`\nerror: ${(err as Error).message}\n`);
   }
 }
