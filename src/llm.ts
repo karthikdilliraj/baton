@@ -17,6 +17,9 @@ export interface ToolDef {
   parameters: Record<string, unknown>; // JSON Schema
 }
 
+/** Anything that can produce the next assistant message (real API or a mock). */
+export type CompleteFn = (messages: Message[], tools?: ToolDef[]) => Promise<AssistantMessage>;
+
 /** Convert our messages to the shape the API expects. */
 function toWire(m: Message): Record<string, unknown> {
   if (m.role === "assistant") {

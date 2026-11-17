@@ -8,7 +8,7 @@
 // Invariant: never break the tool protocol — every assistant tool_calls message
 // must keep its matching tool results. So we clip content in place, and only
 // ever drop/replace ranges that start at a user message (a whole turn).
-import { complete, type Message } from "./llm.js";
+import { complete, type CompleteFn, type Message } from "./llm.js";
 
 export interface ContextOptions {
   /** Hard budget (estimated tokens) for the messages we send. */
@@ -111,7 +111,11 @@ function render(messages: Message[]): string {
  * If history is past the compaction threshold, replace all but the most recent
  * `keepTurns` turns with one model-written summary. Returns true if it compacted.
  */
-export async function compactHistory(history: Message[], opts: ContextOptions): Promise<boolean> {
+export async function compactHistory(
+  history: Message[],
+  opts: ContextOptions,
+  model: CompleteFn = complete,
+): Promise<boolean> {
   if (estimateTokens(history) < opts.maxTokens * opts.compactAt) return false;
   const starts = turnStarts(history);
   if (starts.length <= opts.keepTurns) return false; // nothing old enough to summarize
@@ -120,7 +124,7 @@ export async function compactHistory(history: Message[], opts: ContextOptions): 
   const old = history.slice(1, cut); // everything after system, before the kept turns
   if (old.length === 0) return false;
 
-  const summary = await complete([
+  const summary = await model([
     { role: "system", content: "You summarize conversations faithfully and concisely." },
     {
       role: "user",
@@ -146,8 +150,9 @@ export async function compactHistory(history: Message[], opts: ContextOptions): 
 export async function manageContext(
   history: Message[],
   opts: ContextOptions = defaultContextOptions,
+  model: CompleteFn = complete,
 ): Promise<{ compacted: boolean; dropped: number }> {
-  const compacted = await compactHistory(history, opts);
+  const compacted = await compactHistory(history, opts, model);
   const dropped = dropOldTurns(history, opts.maxTokens);
   return { compacted, dropped };
 }
