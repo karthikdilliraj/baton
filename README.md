@@ -53,6 +53,13 @@ Design choices:
   non-streaming share one code path.
 - **Testable** — the model call is injectable; `test/` runs the whole harness
   offline against a scripted model.
+- **Parallel tool batches** — when the model requests several tools at once,
+  the batch runs concurrently *only if every call is a known read-only tool*
+  (`readonly: true`). Writers/shell/unknown tools force sequential execution,
+  because independent arguments don't guarantee independent side effects.
+  Results always go back in call order with matching `tool_call_id`s.
+  Argument-level dependencies never appear in one batch — the model resolves
+  those across loop steps, seeing each result before forming the next call.
 
 ## Context management
 
@@ -82,10 +89,10 @@ The REPL prints the estimated context size after each turn.
 6. Injectable model call + offline test suite
 7. SSE streaming with tool-call fragment assembly
 8. Persistent sessions with validated save/load
+9. Parallel read-only tool batches, order-preserving results
 
 ## Ideas for next steps
 
 - More tools: web fetch, grep, git
 - Token-accurate counting (provider usage fields) instead of estimates
-- Parallel tool execution within a step
 - A permission prompt before dangerous shell commands

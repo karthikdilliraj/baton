@@ -42,6 +42,7 @@ export function makeTools(workdir: string): Tool[] {
           additionalProperties: false,
         },
       },
+      readonly: true,
       async run(args) {
         return clip(await fs.readFile(inside(args.path), "utf8"), 40_000);
       },
@@ -78,6 +79,7 @@ export function makeTools(workdir: string): Tool[] {
           additionalProperties: false,
         },
       },
+      readonly: true,
       async run(args) {
         const dir = inside(args.path ?? ".");
         const entries = await fs.readdir(dir, { withFileTypes: true });

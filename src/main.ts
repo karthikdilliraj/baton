@@ -36,6 +36,7 @@ const tools: Tool[] = [
       description: "Get the current date and time.",
       parameters: { type: "object", properties: {}, additionalProperties: false },
     },
+    readonly: true,
     async run() {
       return new Date().toString();
     },

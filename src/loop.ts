@@ -6,6 +6,8 @@ import { complete, type AssistantMessage, type CompleteFn, type Message, type To
 
 export interface Tool {
   def: ToolDef;
+  /** Read-only tools may run in parallel within a batch. Default: false (safe). */
+  readonly?: boolean;
   run(args: Record<string, unknown>): Promise<string>;
 }
 
@@ -77,29 +79,50 @@ export async function* turn(
 
     if (reply.content && !streamed) yield { kind: "say", text: reply.content };
 
-    for (const toolCall of reply.toolCalls) {
+    // Announce the whole batch, then execute it, then report results in order.
+    const prepared = reply.toolCalls.map((toolCall) => {
       const parsed = parseArgs(toolCall.args);
-      const args = typeof parsed === "string" ? {} : parsed;
-      yield { kind: "call", name: toolCall.name, args };
+      return {
+        toolCall,
+        args: typeof parsed === "string" ? {} : parsed,
+        parseError: typeof parsed === "string" ? parsed : null,
+      };
+    });
+    for (const p of prepared) {
+      yield { kind: "call", name: p.toolCall.name, args: p.args };
+    }
 
-      let output: string;
-      if (typeof parsed === "string") {
-        output = parsed; // JSON parse error
-      } else {
-        const tool = tools.find((t) => t.def.name === toolCall.name);
-        if (!tool) {
-          output = `Error: unknown tool "${toolCall.name}". Available: ${tools.map((t) => t.def.name).join(", ")}`;
-        } else {
-          try {
-            output = await tool.run(args);
-          } catch (err) {
-            output = `Error: ${(err as Error).message}`; // errors go back to the model, not up the stack
-          }
-        }
+    const runOne = async (p: (typeof prepared)[number]): Promise<string> => {
+      if (p.parseError) return p.parseError;
+      const tool = tools.find((t) => t.def.name === p.toolCall.name);
+      if (!tool) {
+        return `Error: unknown tool "${p.toolCall.name}". Available: ${tools.map((t) => t.def.name).join(", ")}`;
       }
+      try {
+        return await tool.run(p.args);
+      } catch (err) {
+        return `Error: ${(err as Error).message}`; // errors go back to the model, not up the stack
+      }
+    };
 
-      yield { kind: "result", name: toolCall.name, output };
-      history.push({ role: "tool", toolCallId: toolCall.id, content: output });
+    // Parallel only when EVERY call is a known read-only tool with valid args.
+    // Anything that writes, runs shell, or is unknown stays sequential:
+    // independent arguments don't guarantee independent side effects.
+    const allReadOnly = prepared.every((p) => {
+      if (p.parseError) return false;
+      return tools.find((t) => t.def.name === p.toolCall.name)?.readonly === true;
+    });
+    const outputs = allReadOnly
+      ? await Promise.all(prepared.map(runOne)) // results keep call order regardless of finish order
+      : await (async () => {
+          const seq: string[] = [];
+          for (const p of prepared) seq.push(await runOne(p));
+          return seq;
+        })();
+
+    for (let i = 0; i < prepared.length; i++) {
+      yield { kind: "result", name: prepared[i].toolCall.name, output: outputs[i] };
+      history.push({ role: "tool", toolCallId: prepared[i].toolCall.id, content: outputs[i] });
     }
   }
   yield { kind: "done", text: `(stopped: reached the ${maxSteps}-step limit)` };
