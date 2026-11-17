@@ -1,15 +1,31 @@
-// Step 2: multi-turn conversation. The history array IS the agent's memory.
+// Step 3: REPL wired to the agent loop, with one harmless first tool.
 import readline from "node:readline";
-import { complete, type Message } from "./llm.js";
+import type { Message } from "./llm.js";
+import { turn, type Tool } from "./loop.js";
+
+const currentTime: Tool = {
+  def: {
+    name: "current_time",
+    description: "Get the current date and time. Use when the user asks about the time or date.",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+  async run() {
+    return new Date().toString();
+  },
+};
 
 const history: Message[] = [
-  { role: "system", content: "You are a helpful, concise assistant." },
+  {
+    role: "system",
+    content:
+      "You are a helpful assistant with tools. Use a tool when it helps you answer accurately. " +
+      "When done, give a concise final answer.",
+  },
 ];
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-console.log("my-agent — chat with the model. Type 'exit' to quit.\n");
+console.log("my-agent — now with tools. Type 'exit' to quit.\n");
 
-// Async iteration buffers input lines and ends cleanly at EOF (Ctrl+D or pipe).
 process.stdout.write("you › ");
 for await (const line of rl) {
   const input = line.trim();
@@ -17,11 +33,13 @@ for await (const line of rl) {
   if (input) {
     history.push({ role: "user", content: input });
     try {
-      const reply = await complete(history);
-      history.push(reply);
-      console.log(`\n${reply.content ?? "(no text)"}\n`);
+      for await (const ev of turn(history, [currentTime])) {
+        if (ev.kind === "call") console.log(`  ⚙ ${ev.name}(${JSON.stringify(ev.args)})`);
+        else if (ev.kind === "result") console.log(`    ↳ ${ev.output}`);
+        else if (ev.kind === "say") console.log(ev.text);
+        else console.log(`\n${ev.text}\n`);
+      }
     } catch (err) {
-      history.pop(); // drop the failed turn so it doesn't pollute history
       console.error(`\nerror: ${(err as Error).message}\n`);
     }
   }
