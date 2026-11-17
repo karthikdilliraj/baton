@@ -90,3 +90,92 @@ export async function complete(messages: Message[], tools: ToolDef[] = []): Prom
     })),
   };
 }
+
+/**
+ * Streaming variant: yields text chunks as they arrive (SSE), returns the
+ * assembled final message. Tool calls arrive as indexed fragments and are
+ * accumulated. Reasoning content (reasoning_content) is intentionally ignored.
+ */
+export async function* stream(messages: Message[], tools: ToolDef[] = []): AsyncGenerator<string, AssistantMessage> {
+  const { url, key } = endpoint();
+  const body: Record<string, unknown> = {
+    model: process.env.AGENT_MODEL ?? "gpt-4o-mini",
+    messages: messages.map(toWire),
+    stream: true,
+  };
+  if (tools.length) {
+    body.tools = tools.map((t) => ({ type: "function", function: t }));
+    body.tool_choice = "auto";
+  }
+
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(180_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Model API ${res.status}: ${(await res.text()).slice(0, 300)}`);
+  }
+  if (!res.body) throw new Error("Model API returned no body");
+
+  let content = "";
+  const calls = new Map<number, { id: string; name: string; args: string }>();
+  const decoder = new TextDecoder();
+  const reader = res.body.getReader();
+  let buffer = "";
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let nl: number;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (!line.startsWith("data:")) continue;
+      const payload = line.slice(5).trim();
+      if (payload === "[DONE]") continue;
+
+      let chunk: {
+        choices?: Array<{
+          delta?: {
+            content?: string;
+            tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }>;
+          };
+        }>;
+      };
+      try {
+        chunk = JSON.parse(payload);
+      } catch {
+        continue; // keep-alive or partial junk — skip
+      }
+      const delta = chunk.choices?.[0]?.delta;
+      if (!delta) continue;
+
+      if (delta.content) {
+        content += delta.content;
+        yield delta.content;
+      }
+      for (const tc of delta.tool_calls ?? []) {
+        const i = tc.index ?? 0;
+        const cur = calls.get(i) ?? { id: "", name: "", args: "" };
+        if (tc.id) cur.id = tc.id;
+        if (tc.function?.name) cur.name += tc.function.name;
+        if (tc.function?.arguments) cur.args += tc.function.arguments;
+        calls.set(i, cur);
+      }
+    }
+  }
+
+  const toolCalls = [...calls.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, c]) => c)
+    .filter((c) => c.name);
+  return {
+    role: "assistant",
+    content: content || null,
+    toolCalls: toolCalls.length ? toolCalls : undefined,
+  };
+}
