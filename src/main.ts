@@ -1,8 +1,8 @@
-// Step 8: persistent sessions (--session <name>), auto-saved after each turn.
-//   npm start                            → REPL
-//   npm start -- "prompt"                → run once and exit
-//   npm start -- --no-stream "prompt"    → non-streaming mode
-//   npm start -- --session work "prompt" → save/load .sessions/work.json
+// Step 10: safety — shell confirmation gate + --yes opt-out.
+//   npm start                            → REPL (shell asks before running)
+//   npm start -- "prompt"                → one-shot (shell denied unless --yes)
+//   npm start -- --yes "prompt"          → auto-approve shell for this run
+//   npm start -- --session work "prompt" → persistent session
 import path from "node:path";
 import readline from "node:readline";
 import { defaultContextOptions, estimateTokens, manageContext } from "./context.js";
@@ -13,10 +13,12 @@ import { makeTools } from "./tools.js";
 
 const argv = process.argv.slice(2);
 let useStream = true;
+let allowAllShell = false;
 let sessionName: string | undefined;
 const rest: string[] = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--no-stream") useStream = false;
+  else if (argv[i] === "--yes") allowAllShell = true;
   else if (argv[i] === "--session") sessionName = argv[++i];
   else if (argv[i].startsWith("--session=")) sessionName = argv[i].slice("--session=".length);
   else rest.push(argv[i]);
@@ -28,6 +30,50 @@ if (sessionName !== undefined && !/^[a-zA-Z0-9_-]+$/.test(sessionName)) {
 const sessionFile = sessionName ? path.join(".sessions", `${sessionName}.json`) : undefined;
 const oneShot = rest.join(" ").trim();
 const call: ModelCall = useStream ? stream : fromComplete(complete);
+
+// --- input: one readline, a line queue, consumers pull ---------------------
+// A queue (instead of for-await) lets mid-turn confirmation prompts share
+// stdin with the REPL without two interfaces fighting over the stream.
+const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+const queue: string[] = [];
+let inputClosed = false;
+let wake: (() => void) | null = null;
+rl.on("line", (l) => {
+  queue.push(l);
+  wake?.();
+});
+rl.on("close", () => {
+  inputClosed = true;
+  wake?.();
+});
+
+async function nextLine(): Promise<string | null> {
+  while (queue.length === 0 && !inputClosed) {
+    await new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    wake = null;
+  }
+  return queue.shift() ?? null;
+}
+
+// --- shell policy -----------------------------------------------------------
+async function confirmShell(command: string): Promise<boolean> {
+  if (allowAllShell) return true;
+  if (!process.stdin.isTTY || inputClosed) return false; // can't ask → don't run
+  console.log(`\n  ⚠ shell wants to run:\n    ${command}`);
+  for (;;) {
+    process.stdout.write("  allow? [y]es once / [a]lways this session / [n]o › ");
+    const answer = (await nextLine())?.trim().toLowerCase();
+    if (answer === "a") {
+      allowAllShell = true;
+      console.log("  (shell auto-approved for the rest of this session)");
+      return true;
+    }
+    if (answer === "y") return true;
+    if (answer === "n" || answer === null || answer === "") return false;
+  }
+}
 
 const tools: Tool[] = [
   {
@@ -41,7 +87,7 @@ const tools: Tool[] = [
       return new Date().toString();
     },
   },
-  ...makeTools(process.cwd()),
+  ...makeTools(process.cwd(), { confirmShell }),
 ];
 
 const history: Message[] = [
@@ -50,6 +96,7 @@ const history: Message[] = [
     content:
       "You are a helpful agent with tools. Use tools when they help you answer accurately. " +
       "Inspect before changing things, and verify the results of your changes. " +
+      "Shell commands require user approval; if one is denied, do not retry it. " +
       "When done, give a concise final answer.",
   },
 ];
@@ -84,7 +131,6 @@ async function runTurn(input: string): Promise<void> {
       } else if (ev.kind === "say") {
         console.log(ev.text);
       } else {
-        // done: streamed text just needs a newline; otherwise print the answer
         if (printed) process.stdout.write("\n\n");
         else console.log(`\n${ev.text}\n`);
         printed = false;
@@ -104,17 +150,20 @@ async function runTurn(input: string): Promise<void> {
 
 if (oneShot) {
   await runTurn(oneShot);
+  rl.close();
   process.exit(0);
 }
 
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 console.log(`my-agent — tools: ${tools.map((t) => t.def.name).join(", ")}`);
 console.log(
-  `mode: ${useStream ? "streaming" : "non-streaming"}${sessionName ? ` · session: ${sessionName}` : ""} · type 'exit' to quit, 'reset' to clear\n`,
+  `mode: ${useStream ? "streaming" : "non-streaming"} · shell: ${allowAllShell ? "auto-approve (--yes)" : "confirm each command"}` +
+    `${sessionName ? ` · session: ${sessionName}` : ""} · 'exit' to quit, 'reset' to clear\n`,
 );
 
-process.stdout.write("you › ");
-for await (const line of rl) {
+for (;;) {
+  process.stdout.write("you › ");
+  const line = await nextLine();
+  if (line === null) break;
   const input = line.trim();
   if (input === "exit" || input === "quit") break;
   if (input === "reset") {
@@ -124,6 +173,5 @@ for await (const line of rl) {
   } else if (input) {
     await runTurn(input);
   }
-  process.stdout.write("you › ");
 }
 rl.close();

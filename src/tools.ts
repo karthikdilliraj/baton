@@ -7,21 +7,49 @@ import type { Tool } from "./loop.js";
 
 const execAsync = promisify(exec);
 
+export interface ToolHooks {
+  /**
+   * Called before EVERY shell command; return false to deny.
+   * If omitted, the shell tool is disabled (safe by default).
+   */
+  confirmShell?: (command: string) => Promise<boolean>;
+}
+
 function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]`;
 }
 
 /** Build the tool set for a given workspace. Every path is checked against it. */
-export function makeTools(workdir: string): Tool[] {
+export function makeTools(workdir: string, hooks: ToolHooks = {}): Tool[] {
   const root = path.resolve(workdir);
 
-  const inside = (p: unknown): string => {
+  const inside = async (p: unknown): Promise<string> => {
     if (typeof p !== "string" || !p) throw new Error("expected a non-empty 'path' string");
     const full = path.resolve(root, p);
     if (full !== root && !full.startsWith(root + path.sep)) {
       throw new Error(`path is outside the workspace: ${p}`);
     }
-    return full;
+    // Symlink defense: resolve the REAL location of the deepest existing
+    // ancestor. Nonexistent tail segments can't be symlinks, so this also
+    // covers writes to files/dirs that don't exist yet.
+    const realRoot = await fs.realpath(root);
+    let probe = full;
+    for (;;) {
+      let real: string;
+      try {
+        real = await fs.realpath(probe);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        const parent = path.dirname(probe);
+        if (parent === probe) throw new Error(`cannot resolve path: ${p}`);
+        probe = parent;
+        continue;
+      }
+      if (real !== realRoot && !real.startsWith(realRoot + path.sep)) {
+        throw new Error(`path resolves outside the workspace (symlink?): ${p}`);
+      }
+      return full;
+    }
   };
 
   const str = (args: Record<string, unknown>, key: string): string => {
@@ -44,7 +72,7 @@ export function makeTools(workdir: string): Tool[] {
       },
       readonly: true,
       async run(args) {
-        return clip(await fs.readFile(inside(args.path), "utf8"), 40_000);
+        return clip(await fs.readFile(await inside(args.path), "utf8"), 40_000);
       },
     },
     {
@@ -62,7 +90,7 @@ export function makeTools(workdir: string): Tool[] {
         },
       },
       async run(args) {
-        const file = inside(args.path);
+        const file = await inside(args.path);
         const content = str(args, "content");
         await fs.mkdir(path.dirname(file), { recursive: true });
         await fs.writeFile(file, content, "utf8");
@@ -81,7 +109,7 @@ export function makeTools(workdir: string): Tool[] {
       },
       readonly: true,
       async run(args) {
-        const dir = inside(args.path ?? ".");
+        const dir = await inside(args.path ?? ".");
         const entries = await fs.readdir(dir, { withFileTypes: true });
         const names = entries.slice(0, 300).map((e) => (e.isDirectory() ? `${e.name}/` : e.name)).sort();
         if (entries.length > 300) names.push(`…[${entries.length - 300} more]`);
@@ -101,6 +129,12 @@ export function makeTools(workdir: string): Tool[] {
       },
       async run(args) {
         const command = str(args, "command");
+        if (!hooks.confirmShell) {
+          return "Error: shell is disabled (no confirmation hook configured)";
+        }
+        if (!(await hooks.confirmShell(command))) {
+          return "Error: the user denied this command. Do not retry it; use a different approach or ask the user.";
+        }
         try {
           const { stdout, stderr } = await execAsync(command, {
             cwd: root,

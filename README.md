@@ -10,6 +10,7 @@ OpenAI-compatible API (configured for Alibaba Token Plan / Qwen via `.env`).
 npm start                              # interactive REPL (streaming)
 npm start -- "your prompt"             # one-shot
 npm start -- --no-stream "prompt"      # non-streaming mode
+npm start -- --yes "prompt"            # auto-approve shell commands
 npm start -- --session work "prompt"   # persistent session (.sessions/work.json)
 npm test                               # offline tests, no API key needed
 npm run typecheck
@@ -17,6 +18,17 @@ npm run typecheck
 
 REPL commands: `exit`, `reset` (clear history). Sessions auto-save after every
 turn and restore on startup; `--session` names are restricted to `[a-zA-Z0-9_-]`.
+
+## Safety
+
+- **Shell confirmation** — every shell command asks first in the REPL:
+  `[y]` once, `[a]` always for this session, `[n]` deny. Denied commands are
+  reported to the model as results (it's told not to retry). Non-interactive
+  runs deny shell by default; `--yes` is the explicit opt-out. As a library,
+  `makeTools(workdir)` with no `confirmShell` hook disables shell entirely.
+- **Workspace confinement** — file tools check both the string path *and* the
+  real path (symlinks can't smuggle reads/writes outside the workspace; new
+  nested paths are validated via their deepest existing ancestor).
 
 ## Architecture
 
@@ -90,6 +102,7 @@ The REPL prints the estimated context size after each turn.
 7. SSE streaming with tool-call fragment assembly
 8. Persistent sessions with validated save/load
 9. Parallel read-only tool batches, order-preserving results
+10. Safety: shell confirmation gate, symlink-safe workspace confinement
 
 ## Ideas for next steps
 
