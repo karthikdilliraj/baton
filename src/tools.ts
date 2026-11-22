@@ -19,6 +19,12 @@ function clip(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]`;
 }
 
+function str(args: Record<string, unknown>, key: string): string {
+  const v = args[key];
+  if (typeof v !== "string") throw new Error(`missing string argument '${key}'`);
+  return v;
+}
+
 /** Build the tool set for a given workspace. Every path is checked against it. */
 export function makeTools(workdir: string, hooks: ToolHooks = {}): Tool[] {
   const root = path.resolve(workdir);
@@ -50,12 +56,6 @@ export function makeTools(workdir: string, hooks: ToolHooks = {}): Tool[] {
       }
       return full;
     }
-  };
-
-  const str = (args: Record<string, unknown>, key: string): string => {
-    const v = args[key];
-    if (typeof v !== "string") throw new Error(`missing string argument '${key}'`);
-    return v;
   };
 
   return [
@@ -151,3 +151,34 @@ export function makeTools(workdir: string, hooks: ToolHooks = {}): Tool[] {
     },
   ];
 }
+
+/** Read-only HTTP fetch — the network specialist's tool. Not workspace-bound. */
+export const httpGetTool: Tool = {
+  def: {
+    name: "http_get",
+    description: "Fetch an http(s) URL and return status + response text (truncated). Read-only.",
+    parameters: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "full http(s) URL" },
+        timeout_ms: { type: "number", description: "timeout in ms (default 20000)" },
+      },
+      required: ["url"],
+      additionalProperties: false,
+    },
+  },
+  readonly: true,
+  async run(args) {
+    const url = str(args, "url");
+    if (!/^https?:\/\//i.test(url)) throw new Error("only http(s) URLs are supported");
+    const timeout = typeof args.timeout_ms === "number" ? args.timeout_ms : 20_000;
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(timeout),
+      headers: { "user-agent": "my-agent/0.1" },
+    });
+    const len = Number(res.headers.get("content-length") ?? 0);
+    if (len > 2_000_000) throw new Error(`response too large (${len} bytes); refusing`);
+    const text = await res.text();
+    return `HTTP ${res.status} ${res.statusText}\n${clip(text, 40_000)}`;
+  },
+};

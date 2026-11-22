@@ -8,6 +8,8 @@ export interface Tool {
   def: ToolDef;
   /** Read-only tools may run in parallel within a batch. Default: false (safe). */
   readonly?: boolean;
+  /** Per-call parallel safety (e.g. delegate: safe iff the named subtree is read-only). */
+  canParallel?: (args: Record<string, unknown>) => boolean;
   run(args: Record<string, unknown>): Promise<string>;
 }
 
@@ -105,14 +107,17 @@ export async function* turn(
       }
     };
 
-    // Parallel only when EVERY call is a known read-only tool with valid args.
+    // Parallel only when EVERY call is known-safe with valid args: either a
+    // read-only tool, or a tool that declares this specific call parallel-safe.
     // Anything that writes, runs shell, or is unknown stays sequential:
     // independent arguments don't guarantee independent side effects.
-    const allReadOnly = prepared.every((p) => {
+    const parallelSafe = prepared.every((p) => {
       if (p.parseError) return false;
-      return tools.find((t) => t.def.name === p.toolCall.name)?.readonly === true;
+      const tool = tools.find((t) => t.def.name === p.toolCall.name);
+      if (!tool) return false;
+      return tool.readonly === true || tool.canParallel?.(p.args) === true;
     });
-    const outputs = allReadOnly
+    const outputs = parallelSafe
       ? await Promise.all(prepared.map(runOne)) // results keep call order regardless of finish order
       : await (async () => {
           const seq: string[] = [];

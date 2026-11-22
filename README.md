@@ -9,6 +9,8 @@ OpenAI-compatible API (configured for Alibaba Token Plan / Qwen via `.env`).
 ```bash
 npm start                              # interactive REPL (streaming)
 npm start -- "your prompt"             # one-shot
+npm start -- --multi                   # orchestrator mode: delegate to specialist agents
+npm start -- --multi --yes "prompt"    # one-shot multi-agent, shell auto-approved
 npm start -- --no-stream "prompt"      # non-streaming mode
 npm start -- --yes "prompt"            # auto-approve shell commands
 npm start -- --session work "prompt"   # persistent session (.sessions/work.json)
@@ -48,6 +50,8 @@ tools.ts  makeTools(workdir): read_file, write_file, list_dir, shell
 
 context.ts  estimate / trim / compact — keeps history within a token budget
 session.ts  save/load conversations as validated JSON (.sessions/<name>.json)
+agent.ts    multi-agent: runAgent factory, recursive delegate_task, shared budgets
+agents.ts   example registry: network / explorer / action / research-lead
 ```
 
 Design choices:
@@ -91,6 +95,27 @@ Token counts are estimated (~4 chars/token, no deps). Budget defaults to
 64k tokens; override with `AGENT_CONTEXT_TOKENS` in `.env` or the environment.
 The REPL prints the estimated context size after each turn.
 
+## Multi-agent orchestration (`--multi`)
+
+An agent is just (system prompt + tools + model) run through the same `turn()`
+loop. `delegate_task` is a tool whose `run()` starts a child loop; the child's
+final answer becomes the tool result. **Brief down, report up** — parent and
+child share no history, and siblings never talk directly.
+
+- **Registry-driven** (`agents.ts`): any number of specialists, defined as
+  configuration. The delegate tool's schema is generated from the registry.
+- **Recursive**: agents with `canDelegate: true` get their own delegate tool
+  (e.g. research-lead → network). Bounded by a shared orchestration context:
+  depth limit (3), tree-wide spawn budget (10), tree-wide concurrency (3),
+  and lineage-based cycle refusal.
+- **Isolation by construction**: a child can only use its spec's tools —
+  network can't write files, action can't fetch. Shell still hits the
+  confirmation gate.
+- **Subtree-aware parallelism**: a delegate batch runs concurrently only if
+  every agent *reachable* from each named child is read-only — a read-only
+  child that could delegate to a writer is not safe.
+- Child events render indented by depth: `[research-lead] ⚙ …`
+
 ## Build history (one commit per step)
 
 1. Model layer: one chat-completions call
@@ -103,9 +128,11 @@ The REPL prints the estimated context size after each turn.
 8. Persistent sessions with validated save/load
 9. Parallel read-only tool batches, order-preserving results
 10. Safety: shell confirmation gate, symlink-safe workspace confinement
+11. Multi-agent: registry, recursive delegation, shared budgets, subtree-aware parallelism
 
 ## Ideas for next steps
 
 - More tools: web fetch, grep, git
 - Token-accurate counting (provider usage fields) instead of estimates
-- A permission prompt before dangerous shell commands
+- Worktree isolation for parallel writing agents
+- Async/background children with notifications

@@ -1,24 +1,27 @@
-// Step 10: safety — shell confirmation gate + --yes opt-out.
-//   npm start                            → REPL (shell asks before running)
-//   npm start -- "prompt"                → one-shot (shell denied unless --yes)
-//   npm start -- --yes "prompt"          → auto-approve shell for this run
-//   npm start -- --session work "prompt" → persistent session
+// Step 11: --multi turns the harness into an orchestrator over specialist agents.
+//   npm start                            → single-agent REPL
+//   npm start -- --multi                 → orchestrator REPL (delegates to children)
+//   npm start -- --multi --yes "prompt"  → one-shot, shell auto-approved
 import path from "node:path";
 import readline from "node:readline";
+import { makeDelegateTool, newContext } from "./agent.js";
+import { buildRegistry } from "./agents.js";
 import { defaultContextOptions, estimateTokens, manageContext } from "./context.js";
 import { complete, stream, type Message } from "./llm.js";
-import { fromComplete, turn, type ModelCall, type Tool } from "./loop.js";
+import { fromComplete, turn, type Event, type ModelCall, type Tool } from "./loop.js";
 import { loadSession, saveSession } from "./session.js";
 import { makeTools } from "./tools.js";
 
 const argv = process.argv.slice(2);
 let useStream = true;
 let allowAllShell = false;
+let multi = false;
 let sessionName: string | undefined;
 const rest: string[] = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--no-stream") useStream = false;
   else if (argv[i] === "--yes") allowAllShell = true;
+  else if (argv[i] === "--multi") multi = true;
   else if (argv[i] === "--session") sessionName = argv[++i];
   else if (argv[i].startsWith("--session=")) sessionName = argv[i].slice("--session=".length);
   else rest.push(argv[i]);
@@ -90,14 +93,36 @@ const tools: Tool[] = [
   ...makeTools(process.cwd(), { confirmShell }),
 ];
 
+// --- multi-agent mode ---------------------------------------------------------
+const registry = multi ? buildRegistry(process.cwd(), { confirmShell }) : undefined;
+
+function renderChildEvent(agentPath: string, ev: Event): void {
+  const depth = agentPath.split("/").length - 1;
+  const pad = "  ".repeat(depth + 1);
+  const who = `[${agentPath.split("/").at(-1)}]`;
+  if (ev.kind === "call") {
+    console.log(`${pad}${who} ⚙ ${ev.name}(${JSON.stringify(ev.args).slice(0, 120)})`);
+  } else if (ev.kind === "result") {
+    console.log(`${pad}${who} ↳ ${ev.output.slice(0, 160).replace(/\n/g, " ⏎ ")}`);
+  }
+  // child deltas/done are noise for the parent UI; the report arrives as the
+  // parent's own delegate_task result
+}
+
 const history: Message[] = [
   {
     role: "system",
-    content:
-      "You are a helpful agent with tools. Use tools when they help you answer accurately. " +
-      "Inspect before changing things, and verify the results of your changes. " +
-      "Shell commands require user approval; if one is denied, do not retry it. " +
-      "When done, give a concise final answer.",
+    content: multi
+      ? "You are an orchestrator. You do not do work yourself — you delegate to specialist agents " +
+        "with delegate_task and synthesize their reports. Write self-contained briefs: each agent " +
+        "shares no memory with you, so include every fact it needs (paths, URLs, prior findings) and " +
+        "the expected output. Delegate independent tasks in ONE batch so they run in parallel. " +
+        "If a report shows failure, re-delegate with better context or report the limitation honestly. " +
+        "When done, give the user a concise synthesized answer."
+      : "You are a helpful agent with tools. Use tools when they help you answer accurately. " +
+        "Inspect before changing things, and verify the results of your changes. " +
+        "Shell commands require user approval; if one is denied, do not retry it. " +
+        "When done, give a concise final answer.",
   },
 ];
 
@@ -114,9 +139,13 @@ if (sessionFile) {
 async function runTurn(input: string): Promise<void> {
   const mark = history.length; // rollback point if the turn fails
   history.push({ role: "user", content: input });
+  // Fresh orchestration budgets per top-level turn; shared across the whole tree.
+  const turnTools: Tool[] = multi
+    ? [makeDelegateTool(registry!, newContext({}, renderChildEvent))]
+    : tools;
   let printed = false; // did we stream raw text for the current reply?
   try {
-    for await (const ev of turn(history, tools, 10, call)) {
+    for await (const ev of turn(history, turnTools, 10, call)) {
       if (ev.kind === "delta") {
         process.stdout.write(ev.text);
         printed = true;
@@ -154,7 +183,11 @@ if (oneShot) {
   process.exit(0);
 }
 
-console.log(`my-agent — tools: ${tools.map((t) => t.def.name).join(", ")}`);
+console.log(
+  multi
+    ? `my-agent (orchestrator) — agents: ${[...registry!.keys()].join(", ")}`
+    : `my-agent — tools: ${tools.map((t) => t.def.name).join(", ")}`,
+);
 console.log(
   `mode: ${useStream ? "streaming" : "non-streaming"} · shell: ${allowAllShell ? "auto-approve (--yes)" : "confirm each command"}` +
     `${sessionName ? ` · session: ${sessionName}` : ""} · 'exit' to quit, 'reset' to clear\n`,
