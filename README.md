@@ -6,7 +6,88 @@ My own agent harness, built from scratch. Zero runtime dependencies — Node
 built-ins only (`fetch`, `fs`, `child_process`, `readline`). Talks to any
 OpenAI-compatible API (configured for Alibaba Token Plan / Qwen via `.env`).
 
-## Run
+## Quick start
+
+```bash
+npm install
+cp .env.example .env   # then fill in your key / base URL / model
+npm start -- "What files are in this directory? Use your tools."
+```
+
+```
+  ⚙ list_dir({})
+    ↳ README.md ⏎ package.json ⏎ src/ ⏎ test/ ⏎ …
+There are 9 entries: …
+(context: ~180 tokens)
+```
+
+`.env` (any OpenAI-compatible backend works — OpenAI, Ollama, vLLM, …):
+
+```bash
+OPENAI_API_KEY=sk-...                      # or ALIBABA_TOKEN_PLAN_API_KEY
+OPENAI_BASE_URL=https://api.openai.com/v1  # e.g. http://localhost:11434/v1 for Ollama
+AGENT_MODEL=gpt-4o-mini
+```
+
+Or just chat: `npm start` opens a streaming REPL (`exit` to quit, `reset` to
+clear history).
+
+## Use as a library
+
+**Single agent — ~10 lines:**
+
+```ts
+// example.ts — run: node --env-file=.env --import tsx example.ts
+import { turn, makeTools, type Message } from "baton";
+
+const history: Message[] = [
+  { role: "system", content: "You are a helpful assistant with tools." },
+  { role: "user", content: "List the files here and tell me how many there are." },
+];
+
+for await (const ev of turn(history, makeTools(process.cwd()))) {
+  if (ev.kind === "call") console.log("⚙", ev.name, ev.args);
+  if (ev.kind === "done") console.log(ev.text);
+}
+```
+
+`turn()` runs the whole loop — model → tools → results → repeat — and yields
+events you render however you like. (Shell is disabled unless you pass a
+`confirmShell` hook; read/list work out of the box.)
+
+**Multi-agent — add a registry and a delegate tool:**
+
+```ts
+import { makeDelegateTool, newContext, turn, makeTools, type AgentSpec, type Message } from "baton";
+
+const explorer: AgentSpec = {
+  name: "explorer",
+  description: "Reads the workspace; never writes.",
+  systemPrompt: "You explore files read-only. Report findings with exact paths.",
+  tools: makeTools(process.cwd()).filter((t) => t.readonly),
+};
+const registry = new Map([[explorer.name, explorer]]);
+
+const history: Message[] = [
+  { role: "system", content: "You orchestrate: delegate tasks, then synthesize the reports." },
+  { role: "user", content: "What does this project do? Delegate the exploration." },
+];
+
+const delegate = makeDelegateTool(registry, newContext());
+for await (const ev of turn(history, [delegate])) {
+  if (ev.kind === "done") console.log(ev.text);
+}
+```
+
+The child runs its own private loop; only its report comes back. Add more
+specs to the registry for more specialists; set `canDelegate: true` on a spec
+to let it delegate further (budgets and cycle checks are automatic).
+
+A full real-world example — three specialists, frozen proposals, operator
+approval gates, audit trail — lives in
+[optical-assistant](../optical-assistant), built entirely on this library.
+
+## CLI reference
 
 ```bash
 npm start                              # interactive REPL (streaming)
