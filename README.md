@@ -2,9 +2,13 @@
 
 *Pass the baton: brief down, report up.*
 
-My own agent harness, built from scratch. Zero runtime dependencies — Node
-built-ins only (`fetch`, `fs`, `child_process`, `readline`). Talks to any
-OpenAI-compatible API (configured for Alibaba Token Plan / Qwen via `.env`).
+A minimal agent harness for TypeScript/Node. It runs the loop that turns an
+LLM into an agent: send the conversation and tool definitions to the model,
+execute the tool calls it requests, feed the results back, and repeat until it
+produces a final answer. Ships with workspace-safe tools, streaming output,
+context management, persistent sessions, and multi-agent orchestration with
+operator approval gates. Zero runtime dependencies (Node built-ins only);
+works with any OpenAI-compatible API.
 
 ## Quick start
 
