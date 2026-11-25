@@ -1,6 +1,6 @@
 // Step 11 tests: multi-agent orchestration, fully offline with scripted models.
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "bun:test";
 import {
   makeDelegateTool,
   newContext,

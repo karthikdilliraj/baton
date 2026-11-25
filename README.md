@@ -7,15 +7,15 @@ LLM into an agent: send the conversation and tool definitions to the model,
 execute the tool calls it requests, feed the results back, and repeat until it
 produces a final answer. Ships with workspace-safe tools, streaming output,
 context management, persistent sessions, and multi-agent orchestration with
-operator approval gates. Zero runtime dependencies (Node built-ins only);
-works with any OpenAI-compatible API.
+operator approval gates. Zero runtime dependencies; runs on Bun using
+Node-compatible built-ins, and works with any OpenAI-compatible API.
 
 ## Quick start
 
 ```bash
-npm install
+bun install
 cp .env.example .env   # then fill in your key / base URL / model
-npm start -- "What files are in this directory? Use your tools."
+bun start -- "What files are in this directory? Use your tools."
 ```
 
 ```
@@ -33,7 +33,7 @@ OPENAI_BASE_URL=https://api.openai.com/v1  # e.g. http://localhost:11434/v1 for 
 AGENT_MODEL=gpt-4o-mini
 ```
 
-Or just chat: `npm start` opens a streaming REPL (`exit` to quit, `reset` to
+Or just chat: `bun start` opens a streaming REPL (`exit` to quit, `reset` to
 clear history).
 
 ## Use as a library
@@ -41,7 +41,7 @@ clear history).
 **Single agent — ~10 lines:**
 
 ```ts
-// example.ts — run: node --env-file=.env --import tsx example.ts
+// example.ts — run: bun example.ts
 import { turn, makeTools, type Message } from "baton";
 
 const history: Message[] = [
@@ -94,15 +94,15 @@ approval gates, audit trail — lives in
 ## CLI reference
 
 ```bash
-npm start                              # interactive REPL (streaming)
-npm start -- "your prompt"             # one-shot
-npm start -- --multi                   # orchestrator mode: delegate to specialist agents
-npm start -- --multi --yes "prompt"    # one-shot multi-agent, shell auto-approved
-npm start -- --no-stream "prompt"      # non-streaming mode
-npm start -- --yes "prompt"            # auto-approve shell commands
-npm start -- --session work "prompt"   # persistent session (.sessions/work.json)
-npm test                               # offline tests, no API key needed
-npm run typecheck
+bun start                              # interactive REPL (streaming)
+bun start -- "your prompt"             # one-shot
+bun start -- --multi                   # orchestrator mode: delegate to specialist agents
+bun start -- --multi --yes "prompt"    # one-shot multi-agent, shell auto-approved
+bun start -- --no-stream "prompt"      # non-streaming mode
+bun start -- --yes "prompt"            # auto-approve shell commands
+bun start -- --session work "prompt"   # persistent session (.sessions/work.json)
+bun test                               # offline tests, no API key needed
+bun run typecheck
 ```
 
 REPL commands: `exit`, `reset` (clear history). Sessions auto-save after every

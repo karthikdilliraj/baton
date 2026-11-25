@@ -1,7 +1,7 @@
 // Step 9 tests: parallel policy + ordering, proven with a concurrency counter
 // (deterministic — no flaky wall-clock assertions).
 import assert from "node:assert/strict";
-import test from "node:test";
+import { test } from "bun:test";
 import type { AssistantMessage, Message } from "../src/llm.ts";
 import { fromComplete, turn, type Event, type Tool } from "../src/loop.ts";
 import type { CompleteFn } from "../src/llm.ts";
