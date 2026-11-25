@@ -174,7 +174,7 @@ export const httpGetTool: Tool = {
     const timeout = typeof args.timeout_ms === "number" ? args.timeout_ms : 20_000;
     const res = await fetch(url, {
       signal: AbortSignal.timeout(timeout),
-      headers: { "user-agent": "my-agent/0.1" },
+      headers: { "user-agent": "baton/0.1" },
     });
     const len = Number(res.headers.get("content-length") ?? 0);
     if (len > 2_000_000) throw new Error(`response too large (${len} bytes); refusing`);

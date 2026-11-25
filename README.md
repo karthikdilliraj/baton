@@ -1,4 +1,6 @@
-# my-agent
+# baton
+
+*Pass the baton: brief down, report up.*
 
 My own agent harness, built from scratch. Zero runtime dependencies — Node
 built-ins only (`fetch`, `fs`, `child_process`, `readline`). Talks to any

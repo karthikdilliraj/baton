@@ -7,7 +7,7 @@ import type { Message } from "../src/llm.ts";
 import { loadSession, saveSession } from "../src/session.ts";
 
 async function tmpFile(): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "my-agent-session-"));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "baton-session-"));
   return path.join(dir, "s.json");
 }
 

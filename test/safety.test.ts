@@ -7,7 +7,7 @@ import test from "node:test";
 import { makeTools } from "../src/tools.ts";
 
 async function sandbox(): Promise<{ workdir: string; outside: string }> {
-  const base = await fs.mkdtemp(path.join(os.tmpdir(), "my-agent-safety-"));
+  const base = await fs.mkdtemp(path.join(os.tmpdir(), "baton-safety-"));
   const workdir = path.join(base, "workspace");
   const outside = path.join(base, "outside");
   await fs.mkdir(workdir);

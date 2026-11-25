@@ -195,7 +195,7 @@ test("estimateTokens grows with content", () => {
 // ---------- tools ----------
 
 test("file tools work inside the workspace and refuse escapes", async () => {
-  const workdir = await fs.mkdtemp(path.join(os.tmpdir(), "my-agent-test-"));
+  const workdir = await fs.mkdtemp(path.join(os.tmpdir(), "baton-test-"));
   try {
     const tools = makeTools(workdir, { confirmShell: async () => true });
     const byName = (n: string) => tools.find((t) => t.def.name === n)!;

@@ -185,8 +185,8 @@ if (oneShot) {
 
 console.log(
   multi
-    ? `my-agent (orchestrator) — agents: ${[...registry!.keys()].join(", ")}`
-    : `my-agent — tools: ${tools.map((t) => t.def.name).join(", ")}`,
+    ? `baton (orchestrator) — agents: ${[...registry!.keys()].join(", ")}`
+    : `baton — tools: ${tools.map((t) => t.def.name).join(", ")}`,
 );
 console.log(
   `mode: ${useStream ? "streaming" : "non-streaming"} · shell: ${allowAllShell ? "auto-approve (--yes)" : "confirm each command"}` +

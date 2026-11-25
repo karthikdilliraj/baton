@@ -1,4 +1,4 @@
-// Public library API of the my-agent harness.
+// Public library API of the baton harness.
 // Domain applications (e.g. optical-assistant) import from here.
 export * from "./llm.js";
 export * from "./loop.js";
