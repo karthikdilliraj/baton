@@ -21,6 +21,8 @@ function isMessage(m: unknown): m is Message {
       return typeof msg.content === "string";
     case "assistant": {
       if (msg.content !== null && typeof msg.content !== "string") return false;
+      if (msg.thinking !== undefined && typeof msg.thinking !== "string") return false;
+      if (msg.thinkingField !== undefined && typeof msg.thinkingField !== "string") return false;
       if (msg.toolCalls === undefined) return true;
       return (
         Array.isArray(msg.toolCalls) &&
@@ -34,7 +36,11 @@ function isMessage(m: unknown): m is Message {
       );
     }
     case "tool":
-      return typeof msg.toolCallId === "string" && typeof msg.content === "string";
+      return (
+        typeof msg.toolCallId === "string" &&
+        typeof msg.content === "string" &&
+        (msg.summary === undefined || typeof msg.summary === "string")
+      );
     default:
       return false;
   }

@@ -25,6 +25,10 @@ function str(args: Record<string, unknown>, key: string): string {
   return v;
 }
 
+function firstLineOf(text: string): string {
+  return (text.split("\n").find((l) => l.trim().length > 0) ?? "").slice(0, 200);
+}
+
 /** Build the tool set for a given workspace. Every path is checked against it. */
 export function makeTools(workdir: string, hooks: ToolHooks = {}): Tool[] {
   const root = path.resolve(workdir);
@@ -89,6 +93,7 @@ export function makeTools(workdir: string, hooks: ToolHooks = {}): Tool[] {
           additionalProperties: false,
         },
       },
+      sequential: true,
       async run(args) {
         const file = await inside(args.path);
         const content = str(args, "content");
@@ -127,6 +132,8 @@ export function makeTools(workdir: string, hooks: ToolHooks = {}): Tool[] {
           additionalProperties: false,
         },
       },
+      sequential: true,
+      summarize: (_args, output) => firstLineOf(output),
       async run(args) {
         const command = str(args, "command");
         if (!hooks.confirmShell) {
@@ -168,6 +175,7 @@ export const httpGetTool: Tool = {
     },
   },
   readonly: true,
+  summarize: (_args, output) => firstLineOf(output),
   async run(args) {
     const url = str(args, "url");
     if (!/^https?:\/\//i.test(url)) throw new Error("only http(s) URLs are supported");

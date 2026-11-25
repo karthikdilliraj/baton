@@ -34,12 +34,14 @@ export interface OrchestrationContext {
   active: { count: number };
   waiters: Array<() => void>;
   limits: OrchestrLimits;
+  signal?: AbortSignal;
   onEvent?: (path: string, ev: Event) => void;
 }
 
 export function newContext(
   limits: Partial<OrchestrLimits> = {},
   onEvent?: (path: string, ev: Event) => void,
+  signal?: AbortSignal,
 ): OrchestrationContext {
   return {
     depth: 0,
@@ -48,6 +50,7 @@ export function newContext(
     active: { count: 0 },
     waiters: [],
     limits: { ...DEFAULT_LIMITS, ...limits },
+    signal,
     onEvent,
   };
 }
@@ -70,16 +73,15 @@ function release(ctx: OrchestrationContext): void {
 
 // --- parallel-safety analysis ------------------------------------------------
 /**
- * A delegate call is parallel-safe iff EVERY agent reachable from the named
- * child (itself + anything it may delegate to, transitively) has only
- * read-only tools. A read-only child that can delegate to a writer is NOT
- * safe. Cycle-aware, memoized.
+ * A delegate call is parallel-safe iff NO agent reachable from the named
+ * child (itself + anything it may delegate to, transitively) has an
+ * order-dependent (sequential) tool. Cycle-aware, memoized.
  */
-export function readOnlySubtrees(registry: Map<string, AgentSpec>): Set<string> {
+export function parallelSafeSubtrees(registry: Map<string, AgentSpec>): Set<string> {
   const cache = new Map<string, boolean>();
   const visiting = new Set<string>();
 
-  const allReadonly = (spec: AgentSpec): boolean => spec.tools.every((t) => t.readonly === true);
+  const noSequential = (spec: AgentSpec): boolean => spec.tools.every((t) => t.sequential !== true);
 
   const safe = (name: string): boolean => {
     if (cache.has(name)) return cache.get(name)!;
@@ -88,7 +90,7 @@ export function readOnlySubtrees(registry: Map<string, AgentSpec>): Set<string> 
     const spec = registry.get(name);
     let result = false;
     if (spec) {
-      result = allReadonly(spec);
+      result = noSequential(spec);
       if (result && spec.canDelegate) {
         for (const other of registry.keys()) {
           if (other !== name && !safe(other)) {
@@ -132,7 +134,11 @@ export async function runAgent(
       { role: "user", content: brief },
     ];
     let report = "";
-    for await (const ev of turn(history, tools, spec.maxSteps ?? 8, spec.model ?? fromComplete(complete))) {
+    for await (const ev of turn(history, tools, {
+      maxSteps: spec.maxSteps ?? 8,
+      call: spec.model ?? fromComplete(complete),
+      signal: ctx.signal,
+    })) {
       if (ev.kind === "done") report = ev.text;
       ctx.onEvent?.(path, ev);
     }
@@ -148,7 +154,7 @@ export async function runAgent(
 /** Build delegate_task for one owner (root or any child) against a registry. */
 export function makeDelegateTool(registry: Map<string, AgentSpec>, ctx: OrchestrationContext): Tool {
   const names = [...registry.keys()];
-  const safe = readOnlySubtrees(registry);
+  const safe = parallelSafeSubtrees(registry);
   return {
     def: {
       name: "delegate_task",

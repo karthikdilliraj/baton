@@ -51,17 +51,19 @@ function turnStarts(history: Message[]): number[] {
   return starts;
 }
 
-const TRIM_MARKER = "\n…[older tool result trimmed to save context]";
+const TRIM_MARKER = "\n…[earlier tool result summarized to save context]";
 
 /**
- * Clip tool results older than `keepFrom` (an index) to maxChars.
+ * Replace tool results older than `keepFrom` (an index) with their one-line
+ * summary (recorded when the result was produced), or a clip if none exists.
  * Messages stay in place, so tool-call/result pairing is never broken.
  */
 export function trimToolResults(history: Message[], keepFrom: number, maxChars = 400): void {
   for (let i = 0; i < keepFrom && i < history.length; i++) {
     const m = history[i];
     if (m.role === "tool" && m.content.length > maxChars && !m.content.endsWith(TRIM_MARKER)) {
-      m.content = m.content.slice(0, maxChars) + TRIM_MARKER;
+      const replacement = m.summary && m.summary.length > 0 ? m.summary : m.content.slice(0, maxChars);
+      m.content = replacement + TRIM_MARKER;
     }
   }
 }

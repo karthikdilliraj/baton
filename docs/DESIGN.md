@@ -96,3 +96,36 @@ child share no history, and siblings never talk directly.
 - **Workspace confinement** — file tools check both the string path *and* the
   real path (symlinks can't smuggle reads/writes outside the workspace; new
   nested paths are validated via their deepest existing ancestor).
+## v0.2 model & loop behavior (per-model formats and operational hardening)
+
+- **Per-call/per-chat endpoint config** — `complete/stream/messages` take a
+  `CallOptions` ({baseURL, apiKey, model, maxTokens, thinking, signal, …});
+  `createClient(defaults)` binds per-chat defaults. Env vars are the fallback.
+- **Thinking, per provider format** — `thinking: {format:"openai"}` sends
+  `reasoning_effort`; `qwen` sends `enable_thinking`/`thinking_budget`;
+  `openrouter` sends `reasoning: {effort|enabled}` and `dataRetention:"deny"`
+  routes via `provider.data_collection`. The model's thinking is captured and
+  REPLAYED in the field it arrived in (`reasoning_content`/`reasoning`) —
+  without this, thinking-enabled Qwen drifts off-task across turns.
+- **Empty replies** are dropped from outgoing history (Ollama 400s on
+  `content:null` without tool calls); internal fields never leak to the wire.
+- **Usage** (input/output/cached tokens) is parsed per call and surfaced as
+  `{kind:"usage"}` events.
+- **Cancellation** — caller `AbortSignal` threads through fetch and the loop.
+- **Retry** once on network failure or 5xx; 4xx and aborts never retry.
+- **Tool-call budget** — `maxToolCalls` per turn (default 25); calls past the
+  budget are refused WITH a result (history stays protocol-valid), then the
+  turn stops.
+- **Earlier results** are replaced by each tool's one-line summary
+  (`tool.summarize`, default first line) instead of a blunt character clip.
+- **Parallel by default** — a batch runs concurrently unless a tool declares
+  `sequential:true` (order-dependent side effects) or vetoes via
+  `canParallel(args)`. Delegate safety walks the reachable subtree.
+- **Answer hygiene** — textual tool calls (` ```tool_call ``` `,
+  `<tool_call>…`) are stripped; an answer that is nothing else is an error.
+- **Follow-up nudges** — an answer that merely announces a step
+  ("I will now read…") is pushed once (max 2/turn) to act.
+- **Restart from caller history** — `fromWire(stored)` rebuilds/validates a
+  chat from the caller's persisted messages; `toWire` exports back.
+- **Minimal requests** — `tool_choice` and `max_tokens` are sent only when
+  configured; `stream_options.include_usage` on for streaming.

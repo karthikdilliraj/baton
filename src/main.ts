@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { makeDelegateTool, newContext } from "./agent.js";
 import { buildRegistry } from "./agents.js";
 import { defaultContextOptions, estimateTokens, manageContext } from "./context.js";
-import { complete, stream, type Message } from "./llm.js";
+import { createClient, type Message, type ThinkingOptions } from "./llm.js";
 import { fromComplete, turn, type Event, type ModelCall, type Tool } from "./loop.js";
 import { loadSession, saveSession } from "./session.js";
 import { makeTools } from "./tools.js";
@@ -17,14 +17,31 @@ let useStream = true;
 let allowAllShell = false;
 let multi = false;
 let sessionName: string | undefined;
+let thinkingArg: string | undefined;
+let maxTokensArg: number | undefined;
 const rest: string[] = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--no-stream") useStream = false;
   else if (argv[i] === "--yes") allowAllShell = true;
   else if (argv[i] === "--multi") multi = true;
+  else if (argv[i] === "--thinking") thinkingArg = argv[++i];
+  else if (argv[i].startsWith("--thinking=")) thinkingArg = argv[i].slice("--thinking=".length);
+  else if (argv[i] === "--max-tokens") maxTokensArg = Number(argv[++i]);
+  else if (argv[i].startsWith("--max-tokens=")) maxTokensArg = Number(argv[i].slice("--max-tokens=".length));
   else if (argv[i] === "--session") sessionName = argv[++i];
   else if (argv[i].startsWith("--session=")) sessionName = argv[i].slice("--session=".length);
   else rest.push(argv[i]);
+}
+let thinking: ThinkingOptions | undefined;
+if (thinkingArg) {
+  const [format, effort] = thinkingArg.split(":") as [string, string | undefined];
+  if (format === "qwen") thinking = { format: "qwen" };
+  else if (format === "openai") thinking = { format: "openai", effort: (effort as ThinkingOptions["effort"]) ?? "medium" };
+  else if (format === "openrouter") thinking = { format: "openrouter", effort: (effort as ThinkingOptions["effort"]) ?? "medium" };
+  else {
+    console.error("--thinking must be: qwen | openai[:low|medium|high] | openrouter[:low|medium|high]");
+    process.exit(1);
+  }
 }
 if (sessionName !== undefined && !/^[a-zA-Z0-9_-]+$/.test(sessionName)) {
   console.error("Error: session name may only contain letters, digits, '-' and '_'");
@@ -32,7 +49,8 @@ if (sessionName !== undefined && !/^[a-zA-Z0-9_-]+$/.test(sessionName)) {
 }
 const sessionFile = sessionName ? path.join(".sessions", `${sessionName}.json`) : undefined;
 const oneShot = rest.join(" ").trim();
-const call: ModelCall = useStream ? stream : fromComplete(complete);
+const client = createClient({ thinking, maxTokens: maxTokensArg });
+const call: ModelCall = useStream ? client.stream : fromComplete(client.complete);
 
 // --- input: one readline, a line queue, consumers pull ---------------------
 // A queue (instead of for-await) lets mid-turn confirmation prompts share
@@ -61,6 +79,15 @@ async function nextLine(): Promise<string | null> {
 }
 
 // --- shell policy -----------------------------------------------------------
+let currentAbort: AbortController | null = null;
+process.on("SIGINT", () => {
+  if (currentAbort) {
+    currentAbort.abort(); // interrupt the in-flight turn; history rolls back
+  } else {
+    process.exit(0);
+  }
+});
+
 async function confirmShell(command: string): Promise<boolean> {
   if (allowAllShell) return true;
   if (!process.stdin.isTTY || inputClosed) return false; // can't ask → don't run
@@ -140,15 +167,22 @@ async function runTurn(input: string): Promise<void> {
   const mark = history.length; // rollback point if the turn fails
   history.push({ role: "user", content: input });
   // Fresh orchestration budgets per top-level turn; shared across the whole tree.
+  const abort = new AbortController();
+  currentAbort = abort;
   const turnTools: Tool[] = multi
-    ? [makeDelegateTool(registry!, newContext({}, renderChildEvent))]
+    ? [makeDelegateTool(registry!, newContext({}, renderChildEvent, abort.signal))]
     : tools;
   let printed = false; // did we stream raw text for the current reply?
+  const usage = { input: 0, output: 0, cached: 0 };
   try {
-    for await (const ev of turn(history, turnTools, 10, call)) {
+    for await (const ev of turn(history, turnTools, { maxSteps: 10, call, signal: abort.signal })) {
       if (ev.kind === "delta") {
         process.stdout.write(ev.text);
         printed = true;
+      } else if (ev.kind === "usage") {
+        usage.input += ev.usage.input;
+        usage.output += ev.usage.output;
+        usage.cached += ev.usage.cached;
       } else if (ev.kind === "call") {
         if (printed) {
           process.stdout.write("\n");
@@ -168,12 +202,15 @@ async function runTurn(input: string): Promise<void> {
     const { compacted, dropped } = await manageContext(history, defaultContextOptions);
     if (compacted) console.log("(context: older turns compacted into a summary)");
     if (dropped > 0) console.log(`(context: dropped ${dropped} old turn(s) to fit the budget)`);
-    console.log(`(context: ~${estimateTokens(history)} tokens)\n`);
+    console.log(`(context: ~${estimateTokens(history)} tokens · api: in ${usage.input} / out ${usage.output} / cached ${usage.cached})\n`);
     if (sessionFile) await saveSession(sessionFile, history);
   } catch (err) {
     if (printed) process.stdout.write("\n");
     history.length = mark; // forget the failed turn entirely so retry starts clean
-    console.error(`\nerror: ${(err as Error).message}\n`);
+    if ((err as Error).name === "AbortError") console.log("(turn interrupted)\n");
+    else console.error(`\nerror: ${(err as Error).message}\n`);
+  } finally {
+    currentAbort = null;
   }
 }
 

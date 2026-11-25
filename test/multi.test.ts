@@ -4,7 +4,7 @@ import { test } from "bun:test";
 import {
   makeDelegateTool,
   newContext,
-  readOnlySubtrees,
+  parallelSafeSubtrees,
   runAgent,
   type AgentSpec,
 } from "../src/agent.ts";
@@ -150,6 +150,7 @@ interface Tracker { active: number; max: number }
 const tracked = (name: string, readonly: boolean, tracker: Tracker): Tool => ({
   def: { name, description: name, parameters: { type: "object", properties: {} } },
   readonly,
+  sequential: !readonly, // v0.2 policy: writers are order-dependent
   async run() {
     tracker.active++;
     tracker.max = Math.max(tracker.max, tracker.active);
@@ -202,7 +203,7 @@ test("read-only middle manager that can reach a writer is NOT parallel-safe", ()
   const ro = tracked("ro", true, { active: 0, max: 0 });
   const lead = spec("lead", { tools: [ro], canDelegate: true });
   const writer = spec("writer", { tools: [tracked("w", false, { active: 0, max: 0 })] });
-  const safe = readOnlySubtrees(reg(lead, writer));
+  const safe = parallelSafeSubtrees(reg(lead, writer));
   assert.equal(safe.has("lead"), false, "lead can delegate to writer → unsafe");
   assert.equal(safe.has("writer"), false);
 });

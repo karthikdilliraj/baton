@@ -26,6 +26,7 @@ function tracked(name: string, readonly: boolean, ms: number, tracker: Tracker):
       },
     },
     readonly,
+    sequential: !readonly, // v0.2 policy: writers are order-dependent
     async run(args) {
       tracker.active++;
       tracker.max = Math.max(tracker.max, tracker.active);

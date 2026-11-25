@@ -98,6 +98,8 @@ bun start                              # interactive REPL (streaming)
 bun start -- "your prompt"             # one-shot
 bun start -- --multi                   # orchestrator mode: delegate to specialist agents
 bun start -- --multi --yes "prompt"    # one-shot multi-agent, shell auto-approved
+bun start -- --thinking qwen "prompt"  # send reasoning fields: qwen | openai:effort | openrouter:effort
+bun start -- --max-tokens 4096 "..."   # cap output tokens per call
 bun start -- --no-stream "prompt"      # non-streaming mode
 bun start -- --yes "prompt"            # auto-approve shell commands
 bun start -- --session work "prompt"   # persistent session (.sessions/work.json)

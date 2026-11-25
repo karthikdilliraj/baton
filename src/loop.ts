@@ -1,15 +1,21 @@
 // The agent loop, as an async generator.
 // It yields events as things happen; the caller decides how to display them.
 // The model call is injectable (ModelCall) so tests can run fully offline.
+// v0.2: tool-call budget, follow-up nudges, result summaries, cancellation,
+// parallel-by-default (sequential only when a tool declares order dependence).
 import { trimToolResults } from "./context.js";
-import { complete, type AssistantMessage, type CompleteFn, type Message, type ToolDef } from "./llm.js";
+import { complete, type AssistantMessage, type CompleteFn, type Message, type ToolDef, type Usage } from "./llm.js";
 
 export interface Tool {
   def: ToolDef;
-  /** Read-only tools may run in parallel within a batch. Default: false (safe). */
+  /** Read-only hint (still useful for domain policies). */
   readonly?: boolean;
-  /** Per-call parallel safety (e.g. delegate: safe iff the named subtree is read-only). */
+  /** Order-dependent side effects: forces sequential execution in a batch. */
+  sequential?: boolean;
+  /** Per-call parallel veto (e.g. delegate: unsafe if the subtree has writers). */
   canParallel?: (args: Record<string, unknown>) => boolean;
+  /** One-line summary used when this result is trimmed from older context. */
+  summarize?: (args: Record<string, unknown>, output: string) => string;
   run(args: Record<string, unknown>): Promise<string>;
 }
 
@@ -18,6 +24,7 @@ export type Event =
   | { kind: "say"; text: string } // intermediate commentary (non-streaming mode)
   | { kind: "call"; name: string; args: Record<string, unknown> }
   | { kind: "result"; name: string; output: string }
+  | { kind: "usage"; usage: Usage }
   | { kind: "done"; text: string }; // final answer
 
 /**
@@ -27,13 +34,22 @@ export type Event =
 export type ModelCall = (
   messages: Message[],
   tools: ToolDef[],
+  opts?: { signal?: AbortSignal },
 ) => AsyncGenerator<string, AssistantMessage>;
 
 /** Adapt a plain promise-based complete() into a ModelCall. */
 export function fromComplete(fn: CompleteFn): ModelCall {
-  return async function* (messages, tools) {
-    return await fn(messages, tools);
+  return async function* (messages, tools, opts) {
+    return await fn(messages, tools, opts);
   };
+}
+
+export interface TurnOptions {
+  maxSteps?: number; // model round-trips per turn (default 10)
+  maxToolCalls?: number; // tool-call budget per turn (default 25)
+  maxNudges?: number; // follow-up nudges per turn (default 2)
+  call?: ModelCall;
+  signal?: AbortSignal;
 }
 
 /** Parse tool args defensively: bad JSON becomes an error the model can see. */
@@ -45,22 +61,51 @@ function parseArgs(raw: string): Record<string, unknown> | string {
   }
 }
 
+/** Detect "I will now do X" announcements that came with no tool call. */
+export function looksLikeAnnouncement(text: string): boolean {
+  return /\b(I'll|I will|let me|now I'll|next I'll|I'm going to|I am going to)\b[^.]*\b(read|list|check|fetch|search|run|create|write|call|use|delegate|propose|execute|verify|look|inspect|gather|pull|retrieve|prepare|make)\b/i.test(text);
+}
+
+const NUDGE =
+  "You described a next step but made no tool call. Either make the tool call now, or give your final answer if you are done.";
+
+function firstLine(output: string): string {
+  const line = output.split("\n").find((l) => l.trim().length > 0) ?? "";
+  return line.slice(0, 200);
+}
+
 /**
  * Run one user turn to completion. Mutates `history` (that's the point:
  * every message, including tool results, becomes part of the conversation).
+ * Accepts legacy positional form turn(history, tools, maxSteps, call) too.
  */
 export async function* turn(
   history: Message[],
   tools: Tool[],
-  maxSteps = 10,
-  call: ModelCall = fromComplete(complete),
+  maxStepsOrOpts: number | TurnOptions = 10,
+  legacyCall?: ModelCall,
 ): AsyncGenerator<Event> {
+  const opts: TurnOptions =
+    typeof maxStepsOrOpts === "number" ? { maxSteps: maxStepsOrOpts, call: legacyCall } : maxStepsOrOpts;
+  const maxSteps = opts.maxSteps ?? 10;
+  const maxToolCalls = opts.maxToolCalls ?? 25;
+  const maxNudges = opts.maxNudges ?? 2;
+  const call = opts.call ?? fromComplete(complete);
+  const signal = opts.signal;
+
+  let toolCallsUsed = 0;
+  let nudges = 0;
+
   for (let step = 0; step < maxSteps; step++) {
-    // Cheap context defense: clip tool results from earlier turns, keep this turn's intact.
+    if (signal?.aborted) {
+      yield { kind: "done", text: "(interrupted)" };
+      return;
+    }
+    // Cheap context defense: summarize/clip tool results from earlier turns.
     const lastUser = history.map((m) => m.role).lastIndexOf("user");
     trimToolResults(history, lastUser === -1 ? history.length : lastUser);
 
-    const gen = call(history, tools.map((t) => t.def));
+    const gen = call(history, tools.map((t) => t.def), { signal });
     let streamed = false;
     let reply: AssistantMessage;
     for (;;) {
@@ -73,8 +118,15 @@ export async function* turn(
       yield { kind: "delta", text: value };
     }
     history.push(reply);
+    if (reply.usage) yield { kind: "usage", usage: reply.usage };
 
     if (!reply.toolCalls?.length) {
+      // Nudge announced-but-not-executed steps instead of accepting them.
+      if (nudges < maxNudges && reply.content && looksLikeAnnouncement(reply.content)) {
+        nudges++;
+        history.push({ role: "user", content: NUDGE });
+        continue;
+      }
       yield { kind: "done", text: reply.content ?? "" };
       return;
     }
@@ -107,27 +159,50 @@ export async function* turn(
       }
     };
 
-    // Parallel only when EVERY call is known-safe with valid args: either a
-    // read-only tool, or a tool that declares this specific call parallel-safe.
-    // Anything that writes, runs shell, or is unknown stays sequential:
-    // independent arguments don't guarantee independent side effects.
+    // Parallel by default; sequential only if some call is order-dependent,
+    // unknown, malformed, or vetoed by the tool itself.
     const parallelSafe = prepared.every((p) => {
       if (p.parseError) return false;
       const tool = tools.find((t) => t.def.name === p.toolCall.name);
       if (!tool) return false;
-      return tool.readonly === true || tool.canParallel?.(p.args) === true;
+      return tool.sequential !== true && tool.canParallel?.(p.args) !== false;
     });
-    const outputs = parallelSafe
-      ? await Promise.all(prepared.map(runOne)) // results keep call order regardless of finish order
-      : await (async () => {
-          const seq: string[] = [];
-          for (const p of prepared) seq.push(await runOne(p));
-          return seq;
-        })();
+
+    const outputs: string[] = [];
+    if (parallelSafe) {
+      const settled = await Promise.all(
+        prepared.map(async (p) => {
+          if (toolCallsUsed >= maxToolCalls) {
+            return `Error: tool-call budget for this turn is exhausted (${maxToolCalls}). No further calls will run; give your final answer with what you have.`;
+          }
+          toolCallsUsed++;
+          return runOne(p);
+        }),
+      );
+      outputs.push(...settled);
+    } else {
+      for (const p of prepared) {
+        if (toolCallsUsed >= maxToolCalls) {
+          outputs.push(`Error: tool-call budget for this turn is exhausted (${maxToolCalls}). No further calls will run; give your final answer with what you have.`);
+          continue;
+        }
+        toolCallsUsed++;
+        outputs.push(await runOne(p));
+      }
+    }
 
     for (let i = 0; i < prepared.length; i++) {
-      yield { kind: "result", name: prepared[i].toolCall.name, output: outputs[i] };
-      history.push({ role: "tool", toolCallId: prepared[i].toolCall.id, content: outputs[i] });
+      const p = prepared[i];
+      const tool = tools.find((t) => t.def.name === p.toolCall.name);
+      const summary = tool?.summarize?.(p.args, outputs[i]) ?? firstLine(outputs[i]);
+      yield { kind: "result", name: p.toolCall.name, output: outputs[i] };
+      // Every call gets a result — history stays protocol-valid even when refused.
+      history.push({ role: "tool", toolCallId: p.toolCall.id, content: outputs[i], summary });
+    }
+
+    if (toolCallsUsed >= maxToolCalls) {
+      yield { kind: "done", text: `(stopped: tool-call budget of ${maxToolCalls} exhausted)` };
+      return;
     }
   }
   yield { kind: "done", text: `(stopped: reached the ${maxSteps}-step limit)` };
