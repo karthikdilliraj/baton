@@ -87,6 +87,67 @@ The child runs its own private loop; only its report comes back. Add more
 specs to the registry for more specialists; set `canDelegate: true` on a spec
 to let it delegate further (budgets and cycle checks are automatic).
 
+**Routing policy.** A delegating spec can restrict its children with
+`delegateTo: ["network", "explorer"]`. The generated `delegate_task` schema
+lists only eligible, non-ancestor agents, and the same permission is enforced
+at run time even if a model forges an argument. Omit `delegateTo` to keep the
+registry-wide scope; an empty array permits no delegates (and omits the child's
+delegate tool). Unknown names throw a clear validation error. Parallel-safety
+analysis follows these configured edges, so an unreachable writer does not
+serialize unrelated branches. The root orchestrator keeps the full registry
+scope.
+
+**Structured outcomes.** Delegation returns plain report strings by default.
+Opt in with `runAgentResult(...)` or `runAgent(..., { structured: true })` to
+get `{ status, report }`, where `status` is one of `completed`, `failed`,
+`interrupted`, or `budget_exhausted`. `makeDelegateTool(registry, ctx, {
+structuredResults: true })` does the same for `delegate_task.run()` (the loop
+serializes the result as JSON in tool history; legacy callers still get the
+plain string). Status comes from explicit runtime outcomes, never from reading
+the report text.
+
+**Delegation tracing.** Pass an observer when creating the context:
+
+```ts
+const ctx = newContext({}, undefined, undefined, {
+  observer: (ev) => {
+    // ev.phase: "start" | "end"; ev.invocationId; ev.parentInvocationId ("root" or parent ID)
+    // ev.agent; ev.elapsedMs; ev.status ("running" on start, final status on end)
+    // ev.usage: { input, output, cached } (aggregated for this invocation only)
+    console.log(ev.invocationId, ev.agent, ev.phase, ev.status);
+  },
+});
+```
+
+Each invocation gets a unique ID (parallel siblings are distinguishable),
+nested children point at their parent invocation ID, and `usage` aggregates
+only the model calls made by that invocation itself. Lifecycle metadata never
+includes brief or report text, and nothing is written or logged without an
+observer. In the CLI, `--trace` prints concise start/end lines for
+multi-agent delegation.
+
+**Shared model-call budget.** `createModelBudget(limit)` returns a small
+budget object; pass the *same* object to the root `turn(..., { modelBudget })`
+and to `newContext(..., { modelBudget })` so root and every child loop share
+it:
+
+```ts
+const budget = createModelBudget(12); // one fresh budget per top-level turn
+const ctx = newContext({}, undefined, undefined, { modelBudget: budget });
+for await (const ev of turn(history, [makeDelegateTool(registry, ctx)], {
+  modelBudget: budget,
+})) {
+  if (ev.kind === "done" && ev.exhaustedBudget) console.log(ev.exhaustedBudget);
+}
+```
+
+The count is per logical model round trip: each call to the model layer
+consumes one unit, while internal provider retries inside that call are
+outside the count. A unit is debited atomically immediately before dispatch,
+so parallel branches cannot exceed the cap. Unlimited is the default when no
+budget is supplied; each top-level turn should start with a fresh budget. In
+the CLI, `--max-model-calls N` creates one shared budget per top-level turn.
+
 A full real-world example — three specialists, frozen proposals, operator
 approval gates, audit trail — lives in
 [optical-assistant](../optical-assistant), built entirely on this library.
@@ -98,6 +159,8 @@ bun start                              # interactive REPL (streaming)
 bun start -- "your prompt"             # one-shot
 bun start -- --multi                   # orchestrator mode: delegate to specialist agents
 bun start -- --multi --yes "prompt"    # one-shot multi-agent, shell auto-approved
+bun start -- --multi --trace "prompt"  # concise delegation lifecycle trace
+bun start -- --max-model-calls 12 "..." # shared per-turn model-call cap (root + children)
 bun start -- --thinking qwen "prompt"  # send reasoning fields: qwen | openai:effort | openrouter:effort
 bun start -- --max-tokens 4096 "..."   # cap output tokens per call
 bun start -- --no-stream "prompt"      # non-streaming mode

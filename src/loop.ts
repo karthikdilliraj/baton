@@ -19,13 +19,26 @@ export interface Tool {
   run(args: Record<string, unknown>): Promise<string>;
 }
 
+/** Stable structured payload a tool may return instead of a plain string. */
+export interface StructuredToolResult {
+  status: string;
+  report: string;
+}
+
+/** A tool whose run() resolves to a structured result (opt-in delegate_task). */
+export interface StructuredTool<T extends StructuredToolResult = StructuredToolResult> extends Omit<Tool, "run"> {
+  run(args: Record<string, unknown>): Promise<T>;
+}
+
+export type AnyTool = Tool | StructuredTool;
+
 export type Event =
   | { kind: "delta"; text: string } // streamed token chunk (streaming mode only)
   | { kind: "say"; text: string } // intermediate commentary (non-streaming mode)
   | { kind: "call"; name: string; args: Record<string, unknown> }
   | { kind: "result"; name: string; output: string }
   | { kind: "usage"; usage: Usage }
-  | { kind: "done"; text: string }; // final answer
+  | { kind: "done"; text: string; exhaustedBudget?: { kind: "model_calls" | "tool_calls" | "steps"; limit: number } };
 
 /**
  * A model call that yields text chunks as they arrive and RETURNS the final
@@ -44,12 +57,49 @@ export function fromComplete(fn: CompleteFn): ModelCall {
   };
 }
 
+/**
+ * Shared per-turn cap on logical model calls (one model round trip = one call;
+ * provider-level retries inside a call do not consume more). Pass the same
+ * object to the root turn and the orchestration context to share it tree-wide.
+ */
+export interface ModelCallBudget {
+  readonly limit: number;
+  readonly used: number;
+  readonly remaining: number;
+  /** Atomically reserve one logical model call. False when exhausted. */
+  tryConsume(): boolean;
+}
+
+/** Create a fresh model-call budget. Use Infinity for an unlimited budget. */
+export function createModelBudget(limit: number): ModelCallBudget {
+  if (typeof limit !== "number" || Number.isNaN(limit) || limit < 0 || (Number.isFinite(limit) && !Number.isInteger(limit))) {
+    throw new Error("createModelBudget: limit must be a non-negative integer or Infinity");
+  }
+  let used = 0;
+  return {
+    limit,
+    get used() { return used; },
+    get remaining() { return limit === Infinity ? Infinity : Math.max(0, limit - used); },
+    tryConsume() {
+      if (used >= limit) return false;
+      used++;
+      return true;
+    },
+  };
+}
+
+export function modelBudgetExhaustedText(limit: number): string {
+  return `(stopped: model-call budget of ${limit} exhausted)`;
+}
+
 export interface TurnOptions {
   maxSteps?: number; // model round-trips per turn (default 10)
   maxToolCalls?: number; // tool-call budget per turn (default 25)
   maxNudges?: number; // follow-up nudges per turn (default 2)
   call?: ModelCall;
   signal?: AbortSignal;
+  /** Optional shared cap on logical model calls across this tree. */
+  modelBudget?: ModelCallBudget;
 }
 
 /** Parse tool args defensively: bad JSON becomes an error the model can see. */
@@ -81,7 +131,7 @@ function firstLine(output: string): string {
  */
 export async function* turn(
   history: Message[],
-  tools: Tool[],
+  tools: AnyTool[],
   maxStepsOrOpts: number | TurnOptions = 10,
   legacyCall?: ModelCall,
 ): AsyncGenerator<Event> {
@@ -92,6 +142,7 @@ export async function* turn(
   const maxNudges = opts.maxNudges ?? 2;
   const call = opts.call ?? fromComplete(complete);
   const signal = opts.signal;
+  const modelBudget = opts.modelBudget;
 
   let toolCallsUsed = 0;
   let nudges = 0;
@@ -105,17 +156,31 @@ export async function* turn(
     const lastUser = history.map((m) => m.role).lastIndexOf("user");
     trimToolResults(history, lastUser === -1 ? history.length : lastUser);
 
+    if (modelBudget && !modelBudget.tryConsume()) {
+      yield {
+        kind: "done",
+        text: modelBudgetExhaustedText(modelBudget.limit),
+        exhaustedBudget: { kind: "model_calls", limit: modelBudget.limit },
+      };
+      return;
+    }
     const gen = call(history, tools.map((t) => t.def), { signal });
     let streamed = false;
     let reply: AssistantMessage;
-    for (;;) {
-      const { value, done } = await gen.next();
-      if (done) {
-        reply = value;
-        break;
+    try {
+      for (;;) {
+        const { value, done } = await gen.next();
+        if (done) {
+          reply = value;
+          break;
+        }
+        streamed = true;
+        yield { kind: "delta", text: value };
       }
-      streamed = true;
-      yield { kind: "delta", text: value };
+    } finally {
+      // Closing the turn during a delta must also close the model stream.
+      const iterator: AsyncIterator<string> = gen;
+      await iterator.return?.();
     }
     history.push(reply);
     if (reply.usage) yield { kind: "usage", usage: reply.usage };
@@ -153,7 +218,8 @@ export async function* turn(
         return `Error: unknown tool "${p.toolCall.name}". Available: ${tools.map((t) => t.def.name).join(", ")}`;
       }
       try {
-        return await tool.run(p.args);
+        const raw = await tool.run(p.args);
+        return typeof raw === "string" ? raw : JSON.stringify(raw);
       } catch (err) {
         return `Error: ${(err as Error).message}`; // errors go back to the model, not up the stack
       }
@@ -201,9 +267,17 @@ export async function* turn(
     }
 
     if (toolCallsUsed >= maxToolCalls) {
-      yield { kind: "done", text: `(stopped: tool-call budget of ${maxToolCalls} exhausted)` };
+      yield {
+        kind: "done",
+        text: `(stopped: tool-call budget of ${maxToolCalls} exhausted)`,
+        exhaustedBudget: { kind: "tool_calls", limit: maxToolCalls },
+      };
       return;
     }
   }
-  yield { kind: "done", text: `(stopped: reached the ${maxSteps}-step limit)` };
+  yield {
+    kind: "done",
+    text: `(stopped: reached the ${maxSteps}-step limit)`,
+    exhaustedBudget: { kind: "steps", limit: maxSteps },
+  };
 }

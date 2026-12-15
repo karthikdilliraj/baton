@@ -51,6 +51,7 @@ export function buildRegistry(workdir: string, hooks: ToolHooks): Map<string, Ag
         REPORT_FORMAT,
       tools: readOnlyFileTools,
       canDelegate: true, // middle manager: gets its own delegate_task tool
+      delegateTo: ["network", "explorer"], // explicit routing policy: never action
       maxSteps: 8,
     },
   ];

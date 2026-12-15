@@ -75,15 +75,44 @@ child share no history, and siblings never talk directly.
 - **Registry-driven** (`agents.ts`): any number of specialists, defined as
   configuration. The delegate tool's schema is generated from the registry.
 - **Recursive**: agents with `canDelegate: true` get their own delegate tool
-  (e.g. research-lead → network). Bounded by a shared orchestration context:
-  depth limit (3), tree-wide spawn budget (10), tree-wide concurrency (3),
-  and lineage-based cycle refusal.
+  (e.g. research-lead → network/explorer). Bounded by a shared orchestration
+  context: depth limit (3), tree-wide spawn budget (10), tree-wide concurrency
+  (3), and lineage-based cycle refusal. An agent holds a concurrency slot while
+  running a model or its own tools. Delegates acquire slots independently,
+  so a parent can wait for a child even with a single slot.
+- **Routing policy**: `AgentSpec.delegateTo` is an optional allowlist for a
+  delegating agent (omitted = full registry, empty = no delegates). Unknown
+  names fail validation. The generated schema lists only eligible non-ancestor
+  targets; forged calls are rejected at run time while depth/cycle errors stay
+  meaningful. When no targets are eligible the child gets no delegate tool.
+  The root keeps its registry-wide scope.
 - **Isolation by construction**: a child can only use its spec's tools —
   network can't write files, action can't fetch. Shell still hits the
   confirmation gate.
 - **Subtree-aware parallelism**: a delegate batch runs concurrently only if
-  every agent *reachable* from each named child is read-only — a read-only
-  child that could delegate to a writer is not safe.
+  every agent *reachable* from each named child through configured delegate
+  edges is read-only — an unreachable writer does not serialize unrelated
+  branches, and a cycle never hides a reachable sequential tool.
+- **Structured outcomes**: opt-in `{ status, report }` results use the stable
+  statuses `completed`, `failed`, `interrupted`, `budget_exhausted` derived
+  from explicit runtime outcomes (never report prose). Legacy string results
+  and `runAgent`/`turn` callers remain the default; `delegate_task` is still an
+  ordinary tool (structured payloads are JSON-serialized in tool history).
+- **Delegation tracing**: opt-in lifecycle observer events carry a unique
+  invocation ID, parent invocation ID or `"root"`, agent, elapsed time, status,
+  and per-invocation aggregated usage (excludes descendants). Parallel siblings
+  have distinct IDs; brief/report text is never part of lifecycle metadata.
+  CLI `--trace` renders concise start/end lines only when requested.
+- **Shared model-call budget**: optional `createModelBudget(limit)` object
+  shared by root `turn()` and child loops via the orchestration context
+  (`newContext(..., { modelBudget })`). Counts logical model round trips
+  (provider retries inside one call are outside the count), debits atomically
+  immediately before dispatch so parallel branches cannot exceed the cap, and
+  defaults to unlimited. Each top-level turn starts fresh; CLI
+  `--max-model-calls N` shares one budget across root and children. Exhaustion
+  sets `exhaustedBudget` on the `done` event and returns `budget_exhausted`
+  from a structured delegate. The loop stops before a model call and preserves
+  all tool-call/result pairs.
 - Child events render indented by depth: `[research-lead] ⚙ …`
 
 ## Safety model
@@ -120,7 +149,8 @@ child share no history, and siblings never talk directly.
   (`tool.summarize`, default first line) instead of a blunt character clip.
 - **Parallel by default** — a batch runs concurrently unless a tool declares
   `sequential:true` (order-dependent side effects) or vetoes via
-  `canParallel(args)`. Delegate safety walks the reachable subtree.
+  `canParallel(args)`. Delegate safety walks the reachable subtree along
+  configured `delegateTo` edges (cycle-safe).
 - **Answer hygiene** — textual tool calls (` ```tool_call ``` `,
   `<tool_call>…`) are stripped; an answer that is nothing else is an error.
 - **Follow-up nudges** — an answer that merely announces a step

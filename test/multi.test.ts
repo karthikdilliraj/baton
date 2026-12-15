@@ -93,7 +93,7 @@ test("child cannot use tools outside its spec (isolation by construction)", asyn
 
 // ---------- recursion ----------
 
-test("reports flow up a 3-level chain: root → lead → mid → leaf", async () => {
+test("reports flow up a 3-level chain with a single concurrency slot", async () => {
   const leaf = spec("leaf", { model: fromComplete(script(say("LEAF")).fn) });
   const mid = spec("mid", {
     canDelegate: true,
@@ -107,11 +107,12 @@ test("reports flow up a 3-level chain: root → lead → mid → leaf", async ()
       ms.some((m) => m.role === "tool") ? say(`LEAD(${lastToolResult(ms)})`) : call("l1", "delegate_task", { agent: "mid", task: "go" }),
     ),
   });
-  const ctx = newContext();
+  const ctx = newContext({ maxConcurrent: 1 });
   const report = await makeDelegateTool(reg(lead, mid, leaf), ctx).run({ agent: "lead", task: "chain" });
 
   assert.equal(report, "LEAD(MID(LEAF))");
   assert.equal(ctx.spawned.count, 3);
+  assert.equal(ctx.active.count, 0);
 });
 
 test("depth limit refuses deeper delegation", async () => {
@@ -142,6 +143,30 @@ test("spawn budget is shared across the tree", async () => {
   const delegate = makeDelegateTool(reg(leaf), ctx);
   assert.equal(await delegate.run({ agent: "leaf", task: "one" }), "ok");
   assert.match(await delegate.run({ agent: "leaf", task: "two" }), /budget exhausted/);
+});
+
+test("a closed child model stream releases its slot for the next delegate", async () => {
+  let streamClosed = false;
+  const worker = spec("worker", {
+    model: async function* () {
+      try {
+        yield "partial";
+        return say("done");
+      } finally {
+        streamClosed = true;
+      }
+    },
+  });
+  const leaf = spec("leaf", { model: dynamic(() => say("leaf done")) });
+  const ctx = newContext({ maxConcurrent: 1 }, (_path, ev) => {
+    if (ev.kind === "delta") throw new Error("observer stopped");
+  });
+  const delegate = makeDelegateTool(reg(worker, leaf), ctx);
+
+  assert.match(await delegate.run({ agent: "worker", task: "stream" }), /observer stopped/);
+  assert.equal(streamClosed, true);
+  assert.equal(await delegate.run({ agent: "leaf", task: "finish" }), "leaf done");
+  assert.equal(ctx.active.count, 0);
 });
 
 // ---------- parallel safety ----------
@@ -220,4 +245,36 @@ test("tree-wide semaphore caps concurrency even for safe delegates", async () =>
   const history: Message[] = [{ role: "system", content: "orch" }, { role: "user", content: "all" }];
   await collect(turn(history, [delegate], 10, fromComplete(parent.fn)));
   assert.equal(tracker.max, 1, "semaphore serializes despite parallel-safe policy");
+});
+
+test("a parent's own tool and nested delegates honor the same slot limit", async () => {
+  const tracker: Tracker = { active: 0, max: 0 };
+  const leadScript = script({
+    role: "assistant",
+    content: null,
+    toolCalls: [
+      { id: "a", name: "delegate_task", args: JSON.stringify({ agent: "leaf", task: "first" }) },
+      { id: "b", name: "lead-tool", args: "{}" },
+      { id: "c", name: "delegate_task", args: JSON.stringify({ agent: "leaf", task: "second" }) },
+    ],
+  }, say("lead done"));
+  const lead = spec("lead", {
+    canDelegate: true,
+    tools: [tracked("lead-tool", true, tracker)],
+    model: fromComplete(leadScript.fn),
+  });
+  const leaf = spec("leaf", {
+    tools: [tracked("leaf-tool", true, tracker)],
+    model: dynamic((ms) => lastToolResult(ms) ? say("leaf done") : call("leaf", "leaf-tool", {})),
+  });
+  const ctx = newContext({ maxConcurrent: 1 });
+  const delegate = makeDelegateTool(reg(lead, leaf), ctx);
+
+  assert.equal(await delegate.run({ agent: "lead", task: "mixed batch" }), "lead done");
+  assert.deepEqual(leadScript.calls[1].filter((m) => m.role === "tool").map((m) => m.content), [
+    "leaf done", "lead-tool done", "leaf done",
+  ]);
+  assert.equal(ctx.spawned.count, 3);
+  assert.equal(tracker.max, 1);
+  assert.equal(ctx.active.count, 0);
 });

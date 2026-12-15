@@ -2,13 +2,15 @@
 //   npm start                            → single-agent REPL
 //   npm start -- --multi                 → orchestrator REPL (delegates to children)
 //   npm start -- --multi --yes "prompt"  → one-shot, shell auto-approved
+//   --trace                              → concise delegation lifecycle trace
+//   --max-model-calls N                  → shared per-turn model-call budget
 import path from "node:path";
 import readline from "node:readline";
-import { makeDelegateTool, newContext } from "./agent.js";
+import { makeDelegateTool, newContext, type DelegateLifecycleEvent } from "./agent.js";
 import { buildRegistry } from "./agents.js";
 import { defaultContextOptions, estimateTokens, manageContext } from "./context.js";
 import { createClient, type Message, type ThinkingOptions } from "./llm.js";
-import { fromComplete, turn, type Event, type ModelCall, type Tool } from "./loop.js";
+import { createModelBudget, fromComplete, turn, type Event, type ModelCall, type Tool } from "./loop.js";
 import { loadSession, saveSession } from "./session.js";
 import { makeTools } from "./tools.js";
 
@@ -19,18 +21,27 @@ let multi = false;
 let sessionName: string | undefined;
 let thinkingArg: string | undefined;
 let maxTokensArg: number | undefined;
+let traceDelegates = false;
+let maxModelCallsArg: number | undefined;
 const rest: string[] = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--no-stream") useStream = false;
   else if (argv[i] === "--yes") allowAllShell = true;
   else if (argv[i] === "--multi") multi = true;
+  else if (argv[i] === "--trace" || argv[i] === "--trace-delegates") traceDelegates = true;
   else if (argv[i] === "--thinking") thinkingArg = argv[++i];
   else if (argv[i].startsWith("--thinking=")) thinkingArg = argv[i].slice("--thinking=".length);
   else if (argv[i] === "--max-tokens") maxTokensArg = Number(argv[++i]);
   else if (argv[i].startsWith("--max-tokens=")) maxTokensArg = Number(argv[i].slice("--max-tokens=".length));
+  else if (argv[i] === "--max-model-calls") maxModelCallsArg = Number(argv[++i]);
+  else if (argv[i].startsWith("--max-model-calls=")) maxModelCallsArg = Number(argv[i].slice("--max-model-calls=".length));
   else if (argv[i] === "--session") sessionName = argv[++i];
   else if (argv[i].startsWith("--session=")) sessionName = argv[i].slice("--session=".length);
   else rest.push(argv[i]);
+}
+if (maxModelCallsArg !== undefined && (!Number.isInteger(maxModelCallsArg) || maxModelCallsArg < 0)) {
+  console.error("--max-model-calls must be a non-negative integer");
+  process.exit(1);
 }
 let thinking: ThinkingOptions | undefined;
 if (thinkingArg) {
@@ -136,6 +147,17 @@ function renderChildEvent(agentPath: string, ev: Event): void {
   // parent's own delegate_task result
 }
 
+function renderDelegateTrace(ev: DelegateLifecycleEvent): void {
+  const who = `${ev.invocationId} (parent ${ev.parentInvocationId}) ${ev.agent}`;
+  if (ev.phase === "start") {
+    console.log(`  [trace] ${who} started`);
+  } else {
+    console.log(
+      `  [trace] ${who} ${ev.status} in ${ev.elapsedMs}ms · tokens in ${ev.usage.input} / out ${ev.usage.output} / cached ${ev.usage.cached}`,
+    );
+  }
+}
+
 const history: Message[] = [
   {
     role: "system",
@@ -169,13 +191,18 @@ async function runTurn(input: string): Promise<void> {
   // Fresh orchestration budgets per top-level turn; shared across the whole tree.
   const abort = new AbortController();
   currentAbort = abort;
-  const turnTools: Tool[] = multi
-    ? [makeDelegateTool(registry!, newContext({}, renderChildEvent, abort.signal))]
-    : tools;
+  const modelBudget = maxModelCallsArg !== undefined ? createModelBudget(maxModelCallsArg) : undefined;
+  const ctx = multi
+    ? newContext({}, renderChildEvent, abort.signal, {
+        modelBudget,
+        observer: traceDelegates ? renderDelegateTrace : undefined,
+      })
+    : undefined;
+  const turnTools: Tool[] = multi ? [makeDelegateTool(registry!, ctx!)] : tools;
   let printed = false; // did we stream raw text for the current reply?
   const usage = { input: 0, output: 0, cached: 0 };
   try {
-    for await (const ev of turn(history, turnTools, { maxSteps: 10, call, signal: abort.signal })) {
+    for await (const ev of turn(history, turnTools, { maxSteps: 10, call, signal: abort.signal, modelBudget })) {
       if (ev.kind === "delta") {
         process.stdout.write(ev.text);
         printed = true;
@@ -227,6 +254,8 @@ console.log(
 );
 console.log(
   `mode: ${useStream ? "streaming" : "non-streaming"} · shell: ${allowAllShell ? "auto-approve (--yes)" : "confirm each command"}` +
+    `${maxModelCallsArg !== undefined ? ` · model calls/turn: ${maxModelCallsArg}` : ""}` +
+    `${traceDelegates ? " · delegate trace: on" : ""}` +
     `${sessionName ? ` · session: ${sessionName}` : ""} · 'exit' to quit, 'reset' to clear\n`,
 );
 
