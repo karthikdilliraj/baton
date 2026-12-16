@@ -40,27 +40,33 @@ const echo: Tool = {
 
 const sys = (): Message => ({ role: "system", content: "sys" });
 
-test("tool-call budget: refuse past the limit, answer every call, stop the turn", async () => {
+test("tool-call budget: refuse past the limit, answer every call, synthesize once", async () => {
   const s = script(
     { role: "assistant", content: null, toolCalls: [
       { id: "a", name: "echo", args: '{"text":"1"}' },
       { id: "b", name: "echo", args: '{"text":"2"}' },
       { id: "c", name: "echo", args: '{"text":"3"}' },
     ] },
-    say("should not reach here"),
+    say("final synthesis"),
   );
   const history: Message[] = [sys(), { role: "user", content: "go" }];
   const events = await collect(turn(history, [echo], { maxToolCalls: 2, call: fromComplete(s.fn) }));
 
-  const results = events.filter((e) => e.kind === "result") as Array<{ output: string }>;
+  const results = events.filter((e) => e.kind === "result") as Array<{ callId: string; output: string; isError: boolean }>;
   assert.equal(results.length, 3); // every call answered → history stays valid
-  assert.equal(results[0].output, "echo: 1");
-  assert.equal(results[1].output, "echo: 2");
-  assert.match(results[2].output, /budget/);
-  assert.match((events.at(-1) as { text: string }).text, /budget of 2 exhausted/);
+  const byId = new Map(results.map((r) => [r.callId, r]));
+  assert.equal(byId.get("a")!.output, "echo: 1");
+  assert.equal(byId.get("b")!.output, "echo: 2");
+  assert.match(byId.get("c")!.output, /budget/);
+  assert.equal(byId.get("c")!.isError, true);
+  const done = events.at(-1);
+  assert.ok(done?.kind === "done");
+  assert.equal(done.text, "final synthesis");
+  assert.deepEqual(done.exhaustedBudget, { kind: "tool_calls", limit: 2 });
   const toolMsgs = history.filter((m) => m.role === "tool");
   assert.equal(toolMsgs.length, 3);
-  assert.equal(s.calls.length, 1); // stopped without another model call
+  assert.deepEqual(toolMsgs.map((m) => m.role === "tool" ? m.content : ""), ["echo: 1", "echo: 2", results.find((r) => r.callId === "c")!.output]);
+  assert.equal(s.calls.length, 2); // tool batch + one tool-free synthesis call
 });
 
 test("nudge: announced step without a tool call gets pushed to act", async () => {

@@ -220,6 +220,8 @@ async function runTurn(input: string): Promise<void> {
         console.log(`    ↳ ${ev.output.slice(0, 200).replace(/\n/g, " ⏎ ")}`);
       } else if (ev.kind === "say") {
         console.log(ev.text);
+      } else if (ev.kind === "message") {
+        // Reply content is rendered via deltas/say/done; message is metadata.
       } else {
         if (printed) process.stdout.write("\n\n");
         else console.log(`\n${ev.text}\n`);

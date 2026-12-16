@@ -436,7 +436,7 @@ test("child tool history stays valid when the shared budget stops its next model
   assert.equal(toolRuns, 1, "the requested tool still ran and got a result message");
   assert.equal(model.calls.length, 1);
   assert.equal(budget.used, 1);
-  assert.deepEqual(observed.map((ev) => ev.kind), ["call", "result", "done"]);
+  assert.deepEqual(observed.map((ev) => ev.kind), ["message", "call", "result", "done"]);
   const done = observed.at(-1);
   assert.ok(done?.kind === "done");
   assert.deepEqual(done.exhaustedBudget, { kind: "model_calls", limit: 1 });

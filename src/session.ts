@@ -23,6 +23,11 @@ function isMessage(m: unknown): m is Message {
       if (msg.content !== null && typeof msg.content !== "string") return false;
       if (msg.thinking !== undefined && typeof msg.thinking !== "string") return false;
       if (msg.thinkingField !== undefined && typeof msg.thinkingField !== "string") return false;
+      if (
+        msg.stopReason !== undefined &&
+        !["stop", "length", "tool_calls", "content_filter", "unknown"].includes(msg.stopReason as string)
+      ) return false;
+      if (msg.rawStopReason !== undefined && typeof msg.rawStopReason !== "string") return false;
       if (msg.toolCalls === undefined) return true;
       return (
         Array.isArray(msg.toolCalls) &&

@@ -13,6 +13,8 @@ import {
   type ModelCallBudget,
   type StructuredTool,
   type Tool,
+  type ToolContext,
+  type ToolOutput,
 } from "./loop.js";
 
 export interface AgentSpec {
@@ -296,11 +298,13 @@ export async function runAgentResult(
       sequential: tool.sequential,
       canParallel: tool.canParallel?.bind(tool),
       summarize: tool.summarize?.bind(tool),
-      async run(args) {
+      async run(args, toolCtx): Promise<string | ToolOutput> {
         await startActivity();
         try {
-          if (ctx.signal?.aborted) return "(interrupted)";
-          return await tool.run(args);
+          if (ctx.signal?.aborted || toolCtx?.signal?.aborted) {
+            return { text: "(interrupted)", isError: true };
+          }
+          return await tool.run(args, toolCtx);
         } finally {
           endActivity();
         }
@@ -461,7 +465,7 @@ export function makeDelegateTool(
   const safe = parallelSafeSubtrees(registry);
   const structured = options.structuredResults === true;
 
-  const runDelegate = async (args: Record<string, unknown>): Promise<DelegateResult> => {
+  const runDelegate = async (args: Record<string, unknown>, toolCtx?: ToolContext): Promise<DelegateResult> => {
     const name = String(args.agent ?? "");
     const spec = registry.get(name);
     const failed = (report: string): DelegateResult => ({ status: "failed", report });
@@ -490,10 +494,14 @@ export function makeDelegateTool(
     ]
       .filter(Boolean)
       .join("\n\n");
+    const signal = ctx.signal && toolCtx?.signal && ctx.signal !== toolCtx.signal
+      ? AbortSignal.any([ctx.signal, toolCtx.signal])
+      : ctx.signal ?? toolCtx?.signal;
     const childCtx: OrchestrationContext = {
       ...ctx,
       depth: childDepth,
       lineage: [...ctx.lineage, name],
+      signal,
       structuredResults: structured,
     };
     return await runAgentResult(spec, brief, childCtx, registry);
@@ -530,15 +538,15 @@ export function makeDelegateTool(
   if (structured) {
     return {
       ...common,
-      async run(args: Record<string, unknown>): Promise<DelegateResult> {
-        return runDelegate(args);
+      async run(args: Record<string, unknown>, toolCtx?: ToolContext): Promise<DelegateResult> {
+        return runDelegate(args, toolCtx);
       },
     };
   }
   return {
     ...common,
-    async run(args: Record<string, unknown>): Promise<string> {
-      return (await runDelegate(args)).report;
+    async run(args: Record<string, unknown>, toolCtx?: ToolContext): Promise<string> {
+      return (await runDelegate(args, toolCtx)).report;
     },
   };
 }

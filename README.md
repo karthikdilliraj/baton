@@ -148,9 +148,36 @@ so parallel branches cannot exceed the cap. Unlimited is the default when no
 budget is supplied; each top-level turn should start with a fresh budget. In
 the CLI, `--max-model-calls N` creates one shared budget per top-level turn.
 
-A full real-world example — three specialists, frozen proposals, operator
-approval gates, audit trail — lives in
-[optical-assistant](../optical-assistant), built entirely on this library.
+## Library options (v0.3)
+
+`CallOptions` (per call or bound with `createClient(defaults)`; per-call values win):
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `baseURL`, `apiKey`, `model`, `maxTokens`, `thinking`, `dataRetention`, `toolChoice`, `extraBody` | env / unset | Existing endpoint, thinking, routing, and escape-hatch fields. |
+| `signal` | none | Cancels a call or turn; user cancellation is never retried. |
+| `sanitize` | `true` | Strips prose tool calls (` ```tool_call ``` `, `<tool_call>…`) and trims; `false` returns raw text exactly and preserves textual-only tool calls. |
+| `retry` | `{ maxRetries: 1, baseDelayMs: 300 }` | Exponential backoff for HTTP 408/429/5xx and network failures. `Retry-After` (delta seconds or HTTP date) is honored and capped at 30 s; waits abort with `signal`. |
+| `timeoutMs` | complete: `180000`; stream: none | For streaming this is a **total** timeout only when supplied; streams otherwise have no total limit. |
+| `idleTimeoutMs` | `300000` | Streaming only: resets on every received chunk; a silent stream fails with a retryable `ModelError`. |
+| `onRequest` | none | Receives the final request `body` (no credentials) before dispatch. |
+
+New model results carry optional `stopReason` (`"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`, `"unknown"`) and `rawStopReason` (the provider's original string). Neither is sent back in `toWire`; sessions preserve them. Failures use `ModelError` with optional `status` and explicit `retryable`. SSE tool-call fragments assemble by `index`, then by `id` (unseen starts, seen resumes), else append to the latest call; missing ids get unique generated ones. Streams accept `finish_reason` or `[DONE]` individually, process a final line without a newline, and flush `TextDecoder`. An SSE error chunk fails even after text.
+
+`TurnOptions` (plus legacy `turn(history, tools, maxSteps, call)`):
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `maxSteps` | `10` | Model round-trips; `Infinity` removes the step cap. |
+| `maxToolCalls` | `25` | Tool-call cap per turn; `Infinity` removes the cap. When reached, one more tool-free model request synthesizes the final answer (`done.exhaustedBudget` is `tool_calls`); the shared `modelBudget` still applies. |
+| `maxNudges` | `2` | Announcement follow-ups; `0` disables nudging. |
+| `prepareMessages` | none | `(history: readonly Message[]) => Message[] \| Promise<Message[]>` runs before every model request, including final synthesis, and replaces built-in trimming; the hook's result is sent without mutating `history`. |
+| `validateArgs` | none | `(tool: ToolDef, args) => Record<string, unknown>` validates/normalizes parsed arguments; throwing produces a flagged error result and skips `run`. Normalized args are dispatched, summarized, and used for parallel vetoes. |
+| `call`, `signal`, `modelBudget` | defaults | Existing injectable model, cancellation, and shared tree-wide call budget. |
+
+Loop events are now: `delta`, `message` (every model reply before tools), `say`, `call` (`callId`, `name`, `args`), `result` (`callId`, `name`, `output`, `isError`, optional `details`), `usage`, `done`. Tools receive `run(args, ctx)` with optional `ToolContext` (`{ callId, signal }`), and may return a string, `ToolOutput` (`{ text, isError?, details? }`; `details` is event-only), or legacy `StructuredToolResult` (`{ status, report }`, still JSON in model history). Provider tool-call IDs are preserved and duplicates/missing IDs are uniquified per reply while keeping call/result history paired. On `stopReason: "length"`, all tool calls in that reply are refused with flagged results asking for a resend; the turn continues.
+
+**Changed observables in v0.3:** streaming uses an idle timeout (300 s default, reset per chunk) and applies `timeoutMs` only as an optional caller-supplied total timeout (complete keeps its 180 s default); and parallel `result` events are now emitted as each tool finishes (finish order), while tool results in model history remain ordered by tool-call order.
 
 ## CLI reference
 
@@ -179,6 +206,9 @@ turn and restore on startup; `--session` names are restricted to `[a-zA-Z0-9_-]`
   non-interactive runs deny unless `--yes`. As a library, shell is disabled
   without a `confirmShell` hook.
 - File tools are confined to the workspace and symlink-safe.
+- `http_get` is not workspace-bound: it can reach `localhost`, private IPs, and
+  link-local metadata endpoints. Only expose it to agents you trust with
+  network egress; there is no built-in SSRF deny-list.
 - Subagents only get their spec's tools; delegation is bounded by depth, spawn,
   and concurrency budgets.
 

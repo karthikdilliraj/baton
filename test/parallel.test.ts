@@ -107,8 +107,9 @@ test("results keep call order even when finish order differs", async () => {
   const history: Message[] = [{ role: "system", content: "sys" }, { role: "user", content: "go" }];
   const events = await collect(turn(history, [delayTool], 10, fromComplete(s.fn)));
 
-  const results = events.filter((e) => e.kind === "result") as Array<{ output: string }>;
-  assert.deepEqual(results.map((r) => r.output), ["done:first", "done:second", "done:third"]);
+  const results = events.filter((e) => e.kind === "result") as Array<{ callId: string; output: string }>;
+  assert.deepEqual(results.map((r) => r.callId), ["fast", "mid", "slow"]);
+  assert.deepEqual(results.map((r) => r.output), ["done:second", "done:third", "done:first"]);
 
   const toolMsgs = s.calls[1].filter((m) => m.role === "tool");
   assert.deepEqual(toolMsgs.map((m) => m.content), ["done:first", "done:second", "done:third"]);

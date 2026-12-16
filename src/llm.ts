@@ -1,7 +1,6 @@
 // The model layer: one function that turns a conversation into the next message.
 // Internally we use clean camelCase types; the OpenAI wire format stays in here.
-// v0.2: per-call endpoint config, thinking fields + replay, usage, retry,
-// cancellation, empty-reply filtering, textual-tool-call hygiene.
+// v0.3: finish reasons, typed ModelError, retries/backoff, idle streams, hooks.
 
 export type ToolCall = { id: string; name: string; args: string };
 
@@ -10,6 +9,8 @@ export interface Usage {
   output: number;
   cached: number;
 }
+
+export type StopReason = "stop" | "length" | "tool_calls" | "content_filter" | "unknown";
 
 export type Message =
   | { role: "system"; content: string }
@@ -21,6 +22,8 @@ export type Message =
       thinking?: string; // replayed verbatim in the field it arrived in
       thinkingField?: string;
       usage?: Usage;
+      stopReason?: StopReason;
+      rawStopReason?: string;
     }
   | { role: "tool"; toolCallId: string; content: string; summary?: string };
 
@@ -51,8 +54,12 @@ export interface CallOptions {
   dataRetention?: "allow" | "deny";
   toolChoice?: "auto" | "none" | "required"; // sent ONLY when set
   signal?: AbortSignal;
-  timeoutMs?: number;
+  timeoutMs?: number; // complete default 180s; streaming total timeout only when set
   extraBody?: Record<string, unknown>; // escape hatch for provider quirks
+  sanitize?: boolean; // strip textual tool calls (default true)
+  retry?: { maxRetries?: number; baseDelayMs?: number }; // default 1 retry, 300ms base
+  idleTimeoutMs?: number; // streaming idle timeout, reset per chunk (default 300s)
+  onRequest?: (body: Record<string, unknown>) => void; // final body, no credentials
 }
 
 /** Anything that can produce the next assistant message (real API or a mock). */
@@ -61,6 +68,26 @@ export type CompleteFn = (
   tools?: ToolDef[],
   opts?: CallOptions,
 ) => Promise<AssistantMessage>;
+
+/** Typed model-layer failure; retryable is always explicit. */
+export class ModelError extends Error {
+  status?: number;
+  retryable: boolean;
+  constructor(message: string, options: { retryable: boolean; status?: number }) {
+    super(message);
+    this.name = "ModelError";
+    this.retryable = options.retryable;
+    if (options.status !== undefined) this.status = options.status;
+  }
+}
+
+const KNOWN_STOP_REASONS = new Set<StopReason>(["stop", "length", "tool_calls", "content_filter"]);
+
+function stopFields(raw: unknown): { stopReason?: StopReason; rawStopReason?: string } {
+  if (typeof raw !== "string" || raw.length === 0) return {};
+  const stopReason: StopReason = KNOWN_STOP_REASONS.has(raw as StopReason) ? (raw as StopReason) : "unknown";
+  return { stopReason, rawStopReason: raw };
+}
 
 function resolveConfig(opts: CallOptions = {}): { url: string; key: string; model: string } {
   const base = (opts.baseURL ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
@@ -130,6 +157,10 @@ export function fromWire(stored: unknown[]): Message[] {
       if (typeof m.thinkingField === "string") out.thinkingField = m.thinkingField;
       if (typeof m.reasoning_content === "string") { out.thinking = m.reasoning_content; out.thinkingField = "reasoning_content"; }
       if (typeof m.reasoning === "string") { out.thinking = m.reasoning; out.thinkingField = "reasoning"; }
+      if (typeof m.stopReason === "string" && ["stop", "length", "tool_calls", "content_filter", "unknown"].includes(m.stopReason)) {
+        out.stopReason = m.stopReason as StopReason;
+      }
+      if (typeof m.rawStopReason === "string") out.rawStopReason = m.rawStopReason;
       return out;
     }
     if (role === "tool") {
@@ -210,71 +241,264 @@ function parseUsage(u: Record<string, unknown> | undefined): Usage | undefined {
   };
 }
 
+interface WireToolCall {
+  id?: string;
+  function?: { name?: string; arguments?: unknown };
+}
+
 interface WireReply {
   content?: string | null;
-  tool_calls?: Array<{ id: string; function: { name: string; arguments: unknown } }>;
+  tool_calls?: WireToolCall[];
   reasoning_content?: string;
   reasoning?: string;
 }
 
-function toAssistant(m: WireReply, usage?: Usage): AssistantMessage {
+function toAssistant(m: WireReply, usage?: Usage, sanitize = true, finishReason?: unknown): AssistantMessage {
+  const rawContent = typeof m.content === "string" ? m.content : null;
+  const content = sanitize ? (rawContent ? sanitizeAnswer(rawContent) : null) : rawContent;
   const out: AssistantMessage = {
     role: "assistant",
-    content: m.content ? sanitizeAnswer(m.content) : null,
+    content,
     toolCalls: m.tool_calls?.map((c) => ({
-      id: c.id,
-      name: c.function.name,
-      args: typeof c.function.arguments === "string" ? c.function.arguments : JSON.stringify(c.function.arguments ?? {}),
+      id: typeof c.id === "string" ? c.id : "",
+      name: c.function?.name ?? "",
+      args:
+        typeof c.function?.arguments === "string"
+          ? c.function.arguments
+          : JSON.stringify(c.function?.arguments ?? {}),
     })),
   };
   if (m.reasoning_content) { out.thinking = m.reasoning_content; out.thinkingField = "reasoning_content"; }
   else if (m.reasoning) { out.thinking = m.reasoning; out.thinkingField = "reasoning"; }
   if (usage) out.usage = usage;
+  Object.assign(out, stopFields(finishReason));
   return out;
 }
 
-function requestSignal(opts: CallOptions): AbortSignal {
-  const timeout = AbortSignal.timeout(opts.timeoutMs ?? 180_000);
-  return opts.signal ? AbortSignal.any([timeout, opts.signal]) : timeout;
+// --- retries, deadlines, and aborts -------------------------------------------
+const MAX_RETRY_DELAY_MS = 30_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+const retryAfterStore = new WeakMap<ModelError, number>();
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function retrySettings(opts: CallOptions): { maxRetries: number; baseDelayMs: number } {
+  const rawMax = opts.retry?.maxRetries;
+  const rawBase = opts.retry?.baseDelayMs;
+  const maxRetries = typeof rawMax === "number" && Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : 1;
+  const baseDelayMs = typeof rawBase === "number" && Number.isFinite(rawBase) ? Math.max(0, rawBase) : 300;
+  return { maxRetries, baseDelayMs };
+}
 
-async function post(url: string, key: string, body: Record<string, unknown>, opts: CallOptions): Promise<Response> {
-  // Retry ONCE on network failure or 5xx. 4xx and aborts are never retried.
-  for (let attempt = 0; ; attempt++) {
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
-        body: JSON.stringify(body),
-        signal: requestSignal(opts),
-      });
-    } catch (err) {
-      if (opts.signal?.aborted || attempt >= 1) throw err;
-      await sleep(300); // network failure → one retry
-      continue;
+function parseRetryAfter(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const value = header.trim();
+  if (!value) return undefined;
+  let ms: number;
+  if (/^\d+(?:\.\d+)?$/.test(value)) {
+    ms = Number(value) * 1000;
+  } else {
+    const at = Date.parse(value);
+    if (Number.isNaN(at)) return undefined;
+    ms = at - Date.now();
+  }
+  if (!Number.isFinite(ms)) return undefined;
+  return Math.min(Math.max(0, ms), MAX_RETRY_DELAY_MS);
+}
+
+function retryDelay(attempt: number, opts: CallOptions, err: unknown): number {
+  if (err instanceof ModelError) {
+    const headerMs = retryAfterStore.get(err);
+    if (headerMs !== undefined) return headerMs;
+  }
+  const { baseDelayMs } = retrySettings(opts);
+  return Math.min(baseDelayMs * 2 ** attempt, MAX_RETRY_DELAY_MS);
+}
+
+function abortReason(signal: AbortSignal): Error {
+  const reason = (signal as { reason?: unknown }).reason;
+  if (reason && typeof reason === "object" && typeof (reason as { name?: unknown }).name === "string") {
+    return reason as Error;
+  }
+  return new DOMException("This operation was aborted", "AbortError");
+}
+
+function reasonFromSignal(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : abortReason(signal);
+}
+
+function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(reasonFromSignal(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      cleanup();
+      reject(reasonFromSignal(signal));
+    };
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => { cleanup(); resolve(value); },
+      (err) => { cleanup(); reject(err); },
+    );
+  });
+}
+
+function abortableSleep(ms: number, signal: AbortSignal | undefined, extraSignal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+  if (extraSignal?.aborted) {
+    const reason = extraSignal.reason;
+    return Promise.reject(reason instanceof Error ? reason : abortReason(extraSignal));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      extraSignal?.removeEventListener("abort", onExtraAbort);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      cleanup();
+      reject(abortReason(signal!));
+    };
+    const onExtraAbort = () => {
+      cleanup();
+      const reason = extraSignal!.reason;
+      reject(reason instanceof Error ? reason : abortReason(extraSignal!));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    extraSignal?.addEventListener("abort", onExtraAbort, { once: true });
+  });
+}
+
+function forwardAbort(source: AbortSignal | undefined, controller: AbortController, reason?: () => unknown): () => void {
+  if (!source) return () => {};
+  const fire = () => {
+    if (!controller.signal.aborted) controller.abort(reason ? reason() : abortReason(source));
+  };
+  if (source.aborted) {
+    fire();
+    return () => {};
+  }
+  source.addEventListener("abort", fire, { once: true });
+  return () => source.removeEventListener("abort", fire);
+}
+
+function streamFailureMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return String(err);
+}
+
+function sseErrorMessage(error: unknown): string {
+  if (typeof error === "string") return error;
+  if (error && typeof error === "object") {
+    const e = error as Record<string, unknown>;
+    if (typeof e.message === "string") return e.message;
+    if (e.error && typeof e.error === "object") {
+      const nested = e.error as Record<string, unknown>;
+      if (typeof nested.message === "string") return nested.message;
     }
-    if (res.status >= 500 && attempt < 1) {
-      await sleep(300);
-      continue;
-    }
-    if (!res.ok) {
-      throw new Error(`Model API ${res.status}: ${(await res.text()).slice(0, 300)}`);
-    }
-    return res;
+  }
+  try {
+    return JSON.stringify(error) ?? "Model stream error";
+  } catch {
+    return "Model stream error";
   }
 }
 
 /** Send the conversation, get the next assistant message. */
 export async function complete(messages: Message[], tools: ToolDef[] = [], opts: CallOptions = {}): Promise<AssistantMessage> {
   const { url, key, model } = resolveConfig(opts);
-  const res = await post(url, key, buildBody(messages, tools, opts, model, false), opts);
-  const data = (await res.json()) as { choices?: Array<{ message?: WireReply }>; usage?: Record<string, unknown> };
-  const m = data.choices?.[0]?.message;
-  if (!m) throw new Error("Model API returned no message");
-  return toAssistant(m, parseUsage(data.usage));
+  const body = buildBody(messages, tools, opts, model, false);
+  const retry = retrySettings(opts);
+  const sanitize = opts.sanitize !== false;
+  const timeoutMs = opts.timeoutMs ?? 180_000;
+
+  for (let attempt = 0; ; attempt++) {
+    if (opts.signal?.aborted) throw abortReason(opts.signal);
+    opts.onRequest?.(body);
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        if (!controller.signal.aborted) {
+          controller.abort(new ModelError(`Model API request timed out after ${timeoutMs}ms`, { retryable: true }));
+        }
+      }, Math.max(0, timeoutMs));
+    }
+    const unlink = forwardAbort(opts.signal, controller);
+    const cleanup = () => {
+      if (timer !== undefined) { clearTimeout(timer); timer = undefined; }
+      unlink();
+    };
+    let failure: unknown;
+    try {
+      let res: Response;
+      try {
+        res = await withAbort(
+          fetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+            body: JSON.stringify(body),
+            signal: controller.signal,
+          }),
+          controller.signal,
+        );
+      } catch (err) {
+        if (opts.signal?.aborted) throw abortReason(opts.signal);
+        if (controller.signal.aborted && controller.signal.reason instanceof ModelError) throw controller.signal.reason;
+        throw new ModelError(`Model API network error: ${streamFailureMessage(err)}`, { retryable: true });
+      }
+      if (!res.ok) {
+        let text = "";
+        try {
+          text = await withAbort(res.text(), controller.signal);
+        } catch {
+          if (opts.signal?.aborted) throw abortReason(opts.signal);
+          if (controller.signal.aborted && controller.signal.reason instanceof ModelError) throw controller.signal.reason;
+        }
+        if (opts.signal?.aborted) throw abortReason(opts.signal);
+        const err = new ModelError(`Model API ${res.status}: ${text.slice(0, 300)}`, {
+          retryable: isRetryableStatus(res.status),
+          status: res.status,
+        });
+        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+        if (retryAfter !== undefined) retryAfterStore.set(err, retryAfter);
+        throw err;
+      }
+      let data: { choices?: Array<{ message?: WireReply; finish_reason?: string | null }>; usage?: Record<string, unknown> };
+      try {
+        data = (await withAbort(res.json(), controller.signal)) as typeof data;
+      } catch (err) {
+        if (opts.signal?.aborted) throw abortReason(opts.signal);
+        if (controller.signal.aborted && controller.signal.reason instanceof ModelError) throw controller.signal.reason;
+        throw new ModelError(`Model API response error: ${streamFailureMessage(err)}`, { retryable: true });
+      }
+      const choice = data.choices?.[0];
+      const m = choice?.message;
+      if (!m) throw new ModelError("Model API returned no message", { retryable: false });
+      return toAssistant(m, parseUsage(data.usage), sanitize, choice?.finish_reason);
+    } catch (err) {
+      failure = err;
+    } finally {
+      cleanup();
+    }
+    if (opts.signal?.aborted) throw abortReason(opts.signal);
+    const retryable = failure instanceof ModelError && failure.retryable;
+    if (retryable && attempt < retry.maxRetries) {
+      await abortableSleep(retryDelay(attempt, opts, failure), opts.signal);
+      continue;
+    }
+    throw failure;
+  }
 }
 
 /** Bind a client to per-chat defaults; per-call opts still override. */
@@ -285,75 +509,328 @@ export function createClient(defaults: CallOptions): { complete: CompleteFn; str
   };
 }
 
+interface StreamCallFragment {
+  index?: number;
+  id?: string;
+  function?: { name?: string; arguments?: unknown };
+}
+
+interface AssembledCall {
+  id: string;
+  name: string;
+  args: string;
+}
+
+interface StreamChunk {
+  choices?: Array<{
+    delta?: WireReply & { tool_calls?: StreamCallFragment[] };
+    finish_reason?: string | null;
+  }>;
+  usage?: Record<string, unknown>;
+  error?: unknown;
+}
+
 /**
  * Streaming variant: yields text chunks as they arrive (SSE), returns the
- * assembled final message. Tool calls arrive as indexed fragments; thinking
- * (reasoning_content / reasoning) is accumulated for replay, never yielded.
+ * assembled final message. Tool calls arrive as fragments; thinking is
+ * accumulated for replay, never yielded.
  */
 export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: CallOptions = {}): AsyncGenerator<string, AssistantMessage> {
   const { url, key, model } = resolveConfig(opts);
-  const res = await post(url, key, buildBody(messages, tools, opts, model, true), opts);
-  if (!res.body) throw new Error("Model API returned no body");
+  const body = buildBody(messages, tools, opts, model, true);
+  const retry = retrySettings(opts);
+  const sanitize = opts.sanitize !== false;
+  const idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+  const totalTimeoutMs = opts.timeoutMs;
+  let anyTextYielded = false;
 
-  let content = "";
-  let thinking = "";
-  let thinkingField: string | undefined;
-  let usage: Usage | undefined;
-  const calls = new Map<number, { id: string; name: string; args: string }>();
-  const decoder = new TextDecoder();
-  const reader = res.body.getReader();
-  let buffer = "";
-
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    let nl: number;
-    while ((nl = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!line.startsWith("data:")) continue;
-      const payload = line.slice(5).trim();
-      if (payload === "[DONE]") continue;
-
-      let chunk: {
-        choices?: Array<{ delta?: WireReply & { tool_calls?: Array<{ index?: number; id?: string; function?: { name?: string; arguments?: string } }> } }>;
-        usage?: Record<string, unknown>;
-      };
-      try {
-        chunk = JSON.parse(payload);
-      } catch {
-        continue;
-      }
-      if (chunk.usage) usage = parseUsage(chunk.usage);
-      const delta = chunk.choices?.[0]?.delta;
-      if (!delta) continue;
-
-      if (delta.content) {
-        content += delta.content;
-        yield delta.content;
-      }
-      if (delta.reasoning_content) { thinking += delta.reasoning_content; thinkingField = "reasoning_content"; }
-      else if (delta.reasoning) { thinking += delta.reasoning; thinkingField = "reasoning"; }
-      for (const tc of delta.tool_calls ?? []) {
-        const i = tc.index ?? 0;
-        const cur = calls.get(i) ?? { id: "", name: "", args: "" };
-        if (tc.id) cur.id = tc.id;
-        if (tc.function?.name) cur.name += tc.function.name;
-        if (tc.function?.arguments) cur.args += tc.function.arguments;
-        calls.set(i, cur);
-      }
+  let totalController: AbortController | undefined;
+  let totalTimer: ReturnType<typeof setTimeout> | undefined;
+  if (totalTimeoutMs !== undefined) {
+    totalController = new AbortController();
+    if (Number.isFinite(totalTimeoutMs)) {
+      totalTimer = setTimeout(() => {
+        if (!totalController!.signal.aborted) {
+          totalController!.abort(new ModelError(`Model stream timed out after ${totalTimeoutMs}ms`, { retryable: false }));
+        }
+      }, Math.max(0, totalTimeoutMs));
     }
   }
 
-  const toolCalls = [...calls.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c).filter((c) => c.name);
-  const out: AssistantMessage = {
-    role: "assistant",
-    content: content ? sanitizeAnswer(content) : null,
-    toolCalls: toolCalls.length ? toolCalls : undefined,
-  };
-  if (thinking) { out.thinking = thinking; out.thinkingField = thinkingField; }
-  if (usage) out.usage = usage;
-  return out;
+  try {
+    for (let attempt = 0; ; attempt++) {
+      if (opts.signal?.aborted) throw abortReason(opts.signal);
+      if (totalController?.signal.aborted) {
+        const reason = totalController.signal.reason;
+        throw reason instanceof ModelError ? reason : new ModelError(`Model stream timed out after ${totalTimeoutMs}ms`, { retryable: false });
+      }
+
+      opts.onRequest?.(body);
+      const controller = new AbortController();
+      let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let reader: { cancel(): Promise<void>; releaseLock(): void } | undefined;
+      const armIdle = () => {
+        if (!Number.isFinite(idleTimeoutMs)) return;
+        if (idleTimer !== undefined) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          if (!controller.signal.aborted) {
+            controller.abort(new ModelError(`Model stream idle timeout after ${idleTimeoutMs}ms`, { retryable: true }));
+          }
+        }, Math.max(0, idleTimeoutMs));
+      };
+      const clearIdle = () => {
+        if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined; }
+      };
+      const unlinkUser = forwardAbort(opts.signal, controller);
+      const unlinkTotal = forwardAbort(totalController?.signal, controller, () => totalController?.signal.reason);
+      let reachedEof = false;
+      let failure: unknown;
+      let assembled:
+        | {
+            content: string;
+            thinking: string;
+            thinkingField: string | undefined;
+            usage: Usage | undefined;
+            finishRaw: string | undefined;
+            calls: AssembledCall[];
+          }
+        | undefined;
+
+      try {
+        armIdle();
+        let res: Response;
+        try {
+          res = await withAbort(
+            fetch(url, {
+              method: "POST",
+              headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
+              body: JSON.stringify(body),
+              signal: controller.signal,
+            }),
+            controller.signal,
+          );
+        } catch (err) {
+          if (opts.signal?.aborted) throw abortReason(opts.signal);
+          if (controller.signal.aborted && controller.signal.reason instanceof ModelError) throw controller.signal.reason;
+          throw new ModelError(`Model API network error: ${streamFailureMessage(err)}`, { retryable: true });
+        }
+        if (!res.ok) {
+          let text = "";
+          try {
+            text = await withAbort(res.text(), controller.signal);
+          } catch {
+            if (opts.signal?.aborted) throw abortReason(opts.signal);
+            if (controller.signal.aborted && controller.signal.reason instanceof ModelError) throw controller.signal.reason;
+          }
+          if (opts.signal?.aborted) throw abortReason(opts.signal);
+          const err = new ModelError(`Model API ${res.status}: ${text.slice(0, 300)}`, {
+            retryable: isRetryableStatus(res.status),
+            status: res.status,
+          });
+          const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
+          if (retryAfter !== undefined) retryAfterStore.set(err, retryAfter);
+          throw err;
+        }
+        if (!res.body) throw new ModelError("Model API returned no body", { retryable: true });
+        const bodyReader = res.body.getReader();
+        reader = bodyReader;
+
+        let content = "";
+        let thinking = "";
+        let thinkingField: string | undefined;
+        let usage: Usage | undefined;
+        let finishRaw: string | undefined;
+        let finishSeen = false;
+        let doneSeen = false;
+        const decoder = new TextDecoder();
+        let buffer = "";
+        type FragmentEntry = { id: string; name: string; args: string; index?: number };
+        const entries: FragmentEntry[] = [];
+        const byIndex = new Map<number, FragmentEntry>();
+        const byId = new Map<string, FragmentEntry>();
+        let latestCall: FragmentEntry | undefined;
+        const pending: string[] = [];
+
+        const processLine = (rawLine: string) => {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) return;
+          const payload = line.slice(5).trim();
+          if (!payload) return;
+          if (payload === "[DONE]") { doneSeen = true; return; }
+          let chunk: StreamChunk;
+          try {
+            chunk = JSON.parse(payload) as StreamChunk;
+          } catch {
+            return;
+          }
+          if (chunk && typeof chunk === "object" && chunk.error !== undefined && chunk.error !== null) {
+            throw new ModelError(sseErrorMessage(chunk.error), { retryable: false });
+          }
+          if (chunk?.usage) usage = parseUsage(chunk.usage);
+          const choice = chunk?.choices?.[0];
+          if (choice?.finish_reason !== undefined && choice.finish_reason !== null && choice.finish_reason !== "") {
+            finishRaw = typeof choice.finish_reason === "string" ? choice.finish_reason : String(choice.finish_reason);
+            finishSeen = true;
+          }
+          const delta = choice?.delta;
+          if (!delta) return;
+          if (typeof delta.content === "string" && delta.content.length > 0) {
+            content += delta.content;
+            pending.push(delta.content);
+          }
+          if (delta.reasoning_content) { thinking += delta.reasoning_content; thinkingField = "reasoning_content"; }
+          else if (delta.reasoning) { thinking += delta.reasoning; thinkingField = "reasoning"; }
+          for (const tc of delta.tool_calls ?? []) {
+            let cur: FragmentEntry | undefined;
+            const id = typeof tc.id === "string" ? tc.id : "";
+            if (typeof tc.index === "number") {
+              cur = byIndex.get(tc.index);
+              const unindexed = id ? byId.get(id) : undefined;
+              if (!cur && unindexed && unindexed.index === undefined) cur = unindexed;
+              if (!cur) {
+                cur = { id, name: "", args: "" };
+                entries.push(cur);
+              }
+              cur.index = tc.index;
+              byIndex.set(tc.index, cur);
+            } else {
+              cur = id ? byId.get(id) : latestCall;
+              if (!cur) {
+                cur = { id, name: "", args: "" };
+                entries.push(cur);
+              }
+            }
+            if (id) {
+              if (!cur.id) cur.id = id;
+              byId.set(id, cur);
+            }
+            latestCall = cur;
+            const fn = tc.function;
+            if (!fn) continue;
+            if (typeof fn.name === "string" && fn.name.length > 0) cur.name += fn.name;
+            if (typeof fn.arguments === "string") cur.args += fn.arguments;
+            else if (fn.arguments !== undefined && fn.arguments !== null) cur.args += JSON.stringify(fn.arguments);
+          }
+        };
+
+        const yieldPending = async function* (): AsyncGenerator<string> {
+          while (pending.length > 0) {
+            const text = pending.shift()!;
+            anyTextYielded = true;
+            yield text;
+          }
+        };
+
+        for (;;) {
+          armIdle();
+          const { done, value } = await withAbort(bodyReader.read(), controller.signal);
+          clearIdle();
+          if (done) { reachedEof = true; break; }
+          buffer += decoder.decode(value, { stream: true });
+          let nl: number;
+          while ((nl = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, nl);
+            buffer = buffer.slice(nl + 1);
+            processLine(line);
+            yield* yieldPending();
+            if (doneSeen) break;
+          }
+          if (doneSeen) break;
+        }
+        if (reachedEof && !doneSeen) {
+          buffer += decoder.decode();
+          let nl: number;
+          while ((nl = buffer.indexOf("\n")) >= 0) {
+            const line = buffer.slice(0, nl);
+            buffer = buffer.slice(nl + 1);
+            processLine(line);
+            yield* yieldPending();
+            if (doneSeen) break;
+          }
+          if (!doneSeen && buffer.trim().length > 0) {
+            processLine(buffer);
+            buffer = "";
+            yield* yieldPending();
+          }
+        }
+        if (!doneSeen && !finishSeen) {
+          throw new ModelError("Model stream ended before completion (no finish_reason or [DONE])", { retryable: true });
+        }
+
+        const reserved = new Set(entries.map((e) => e.id).filter((id) => id.length > 0));
+        const used = new Set<string>();
+        let generated = 1;
+        for (const e of entries) {
+          if (!e.id) {
+            do {
+              e.id = `call_${generated++}`;
+            } while (reserved.has(e.id) || used.has(e.id));
+          }
+          used.add(e.id);
+        }
+        const ordered = entries
+          .map((entry, position) => ({ entry, position }))
+          .sort((a, b) => {
+            if (a.entry.index !== undefined && b.entry.index !== undefined) return a.entry.index - b.entry.index;
+            if (a.entry.index !== undefined) return -1;
+            if (b.entry.index !== undefined) return 1;
+            return a.position - b.position;
+          })
+          .map((x) => x.entry);
+        assembled = {
+          content,
+          thinking,
+          thinkingField,
+          usage,
+          finishRaw,
+          calls: ordered.filter((c) => c.name).map((c) => ({ id: c.id, name: c.name, args: c.args })),
+        };
+      } catch (err) {
+        if (controller.signal.aborted && controller.signal.reason instanceof ModelError) {
+          failure = controller.signal.reason;
+        } else {
+          failure = err;
+        }
+      } finally {
+        clearIdle();
+        unlinkUser();
+        unlinkTotal();
+        if (reader) {
+          if (!reachedEof) {
+            void reader.cancel().catch(() => {});
+          }
+          try { reader.releaseLock(); } catch { /* already released */ }
+        }
+      }
+
+      if (failure !== undefined) {
+        if (opts.signal?.aborted) throw abortReason(opts.signal);
+        let err: ModelError;
+        if (failure instanceof ModelError) {
+          err = failure;
+        } else {
+          err = new ModelError(`Model stream error: ${streamFailureMessage(failure)}`, { retryable: true });
+        }
+        if (!anyTextYielded && err.retryable && attempt < retry.maxRetries) {
+          await abortableSleep(retryDelay(attempt, opts, err), opts.signal, totalController?.signal);
+          continue;
+        }
+        throw err;
+      }
+
+      if (!assembled) throw new ModelError("Model stream produced no result", { retryable: false });
+      const rawContent = assembled.content.length > 0 ? assembled.content : null;
+      const out: AssistantMessage = {
+        role: "assistant",
+        content: sanitize ? (rawContent ? sanitizeAnswer(rawContent) : null) : rawContent,
+        toolCalls: assembled.calls.length ? assembled.calls : undefined,
+      };
+      if (assembled.thinking) { out.thinking = assembled.thinking; out.thinkingField = assembled.thinkingField; }
+      if (assembled.usage) out.usage = assembled.usage;
+      Object.assign(out, stopFields(assembled.finishRaw));
+      return out;
+    }
+  } finally {
+    if (totalTimer !== undefined) clearTimeout(totalTimer);
+  }
 }

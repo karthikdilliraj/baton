@@ -10,7 +10,7 @@ main.ts   entry: REPL + one-shot mode, renders events
   ▼
 loop.ts   turn(): async generator — the agent loop
   │         model reply → tool calls → execute → results back → repeat
-  │         yields events: say | call | result | done
+  │         yields events: delta | message | say | call | result | usage | done
   ▼
 llm.ts    complete(): messages → next assistant message
   │         clean internal types, OpenAI wire format hidden inside
@@ -34,18 +34,20 @@ Design choices:
 - **Step limit** — `turn()` stops after 10 model round-trips per user turn.
 - **Failed turns roll back** — history is restored to its pre-turn state on error.
 - **Streaming** — `llm.stream()` parses SSE, yields text deltas live, and
-  reassembles tool calls from indexed fragments. The loop takes any `ModelCall`
-  (generator yielding chunks, returning the final message), so streaming and
-  non-streaming share one code path.
+  reassembles tool-call fragments (by `index`, then by `id`, else appended to
+  the latest call). The loop takes any `ModelCall` (generator yielding chunks,
+  returning the final message), so streaming and non-streaming share one code
+  path.
 - **Testable** — the model call is injectable; `test/` runs the whole harness
   offline against a scripted model.
-- **Parallel tool batches** — when the model requests several tools at once,
-  the batch runs concurrently *only if every call is a known read-only tool*
-  (`readonly: true`). Writers/shell/unknown tools force sequential execution,
-  because independent arguments don't guarantee independent side effects.
-  Results always go back in call order with matching `tool_call_id`s.
-  Argument-level dependencies never appear in one batch — the model resolves
-  those across loop steps, seeing each result before forming the next call.
+- **Parallel tool batches** — batches run in parallel by default and only
+  become sequential when a tool declares `sequential: true` (side-effecting
+  tools that require ordering must set it), vetoes via `canParallel(args) ===
+  false`, or a call is unknown/malformed/validation-failed. Results in model
+  history always stay in tool-call order with matching `tool_call_id`s, while
+  `result` events are yielded as each call finishes. Argument-level
+  dependencies never appear in one batch — the model resolves those across
+  loop steps, seeing each result before forming the next call.
 
 ## Context management
 
@@ -79,7 +81,8 @@ child share no history, and siblings never talk directly.
   context: depth limit (3), tree-wide spawn budget (10), tree-wide concurrency
   (3), and lineage-based cycle refusal. An agent holds a concurrency slot while
   running a model or its own tools. Delegates acquire slots independently,
-  so a parent can wait for a child even with a single slot.
+  so a parent can wait for a child even with a single slot; the recursive
+  `maxConcurrent: 1` deadlock fix remains covered by multi-agent tests.
 - **Routing policy**: `AgentSpec.delegateTo` is an optional allowlist for a
   delegating agent (omitted = full registry, empty = no delegates). Unknown
   names fail validation. The generated schema lists only eligible non-ancestor
@@ -142,9 +145,10 @@ child share no history, and siblings never talk directly.
   `{kind:"usage"}` events.
 - **Cancellation** — caller `AbortSignal` threads through fetch and the loop.
 - **Retry** once on network failure or 5xx; 4xx and aborts never retry.
+  (v0.3 extends this with configurable retry/backoff and Retry-After below.)
 - **Tool-call budget** — `maxToolCalls` per turn (default 25); calls past the
-  budget are refused WITH a result (history stays protocol-valid), then the
-  turn stops.
+  budget are refused WITH a result (history stays protocol-valid). In v0.3 the
+  turn then gets one tool-free synthesis request (see below).
 - **Earlier results** are replaced by each tool's one-line summary
   (`tool.summarize`, default first line) instead of a blunt character clip.
 - **Parallel by default** — a batch runs concurrently unless a tool declares
@@ -159,3 +163,128 @@ child share no history, and siblings never talk directly.
   chat from the caller's persisted messages; `toWire` exports back.
 - **Minimal requests** — `tool_choice` and `max_tokens` are sent only when
   configured; `stream_options.include_usage` on for streaming.
+
+## Safety notes
+
+- `http_get` is deliberately not workspace-bound: it can fetch `http(s)` URLs
+  including `localhost`, private IP ranges, and link-local/metadata endpoints.
+  There is no built-in SSRF deny-list; expose it only to agents trusted with
+  network egress.
+
+## v0.3 model-layer & loop handover
+
+### Model layer (`llm.ts`)
+
+- **Finish reasons** — `AssistantMessage` gains optional `stopReason`
+  (`stop | length | tool_calls | content_filter | unknown`) and
+  `rawStopReason` (provider string preserved verbatim). Unfamiliar values map
+  to `unknown`. Both `complete` and `stream` populate them from
+  `finish_reason`; `toWire` never emits them; `fromWire` and session load/save
+  preserve them (sessions reject invalid `stopReason` types).
+- **Typed errors** — `ModelError extends Error` has optional `status` and
+  required `retryable`. Used for HTTP failures (`status`, retryable for
+  408/429/5xx), SSE `error` chunks (message copied verbatim, non-retryable),
+  streams ending without `finish_reason` or `[DONE]` (retryable), network
+  failures/timeouts (retryable), and idle/total stream timeouts. SSE errors
+  after yielded text still throw rather than returning partial success.
+- **Completion markers** — a stream completes when it has seen either a
+  non-empty `finish_reason` or `[DONE]`; missing both at EOF is an early-end
+  error. `[DONE]` can end reading before connection EOF.
+- **SSE parsing** — tool-call fragments use OpenAI `index` when present
+  (ordered by index). Without index: a provider `id` starts an unseen call or
+  resumes a seen one; a fragment with neither appends to the latest call.
+  Missing ids get unique `call_N` ids that avoid provider ids. The final
+  `TextDecoder` flush and a trailing `data:` line without a newline are
+  processed.
+- **Sanitize option** — `CallOptions.sanitize` defaults to `true`. `false`
+  returns raw content exactly (no trim/strip) and allows textual-only prose
+  tool calls to pass through unthrown. Bound client defaults merge under
+  per-call overrides.
+- **Retry policy** — `retry: { maxRetries?: number; baseDelayMs?: number }`
+  defaults to one retry and 300 ms base. Delay is `base * 2^attempt`, capped at
+  30 s; HTTP 408/429/5xx and network failures are eligible. `Retry-After`
+  accepts delta seconds or an HTTP date, overrides computed backoff, and is
+  clamped to [0, 30 s]. Waits use abortable timers and listeners are removed.
+  User cancellation is never retried.
+- **Stream retries** — eligible stream failures retry only before any text
+  delta has been yielded. After text is shown, the retryable `ModelError` is
+  thrown instead of replaying output. Per-attempt idle timers, deadline
+  timers, abort listeners, and `ReadableStream` readers are cancelled/released
+  on success, failure, retry, and early consumer return; total streaming
+  timeout also interrupts backoff waits.
+- **Streaming timeouts** — `idleTimeoutMs` defaults to 300 s and is re-armed
+  for each chunk read (it does not count time the consumer spends rendering a
+  yielded delta). `timeoutMs` is a caller-supplied total stream deadline only
+  when set; without it streams have no total limit. `complete` keeps its 180 s
+  default request timeout per attempt.
+- **Request hook** — `CallOptions.onRequest(body)` receives the final wire
+  body (including stream flags, thinking/routing fields, and `extraBody`) just
+  before dispatch; credentials live only in headers and never appear in body.
+
+### Agent loop (`loop.ts` & `agent.ts`)
+
+- **Events** — every model reply yields `{kind:"message", message}` after it
+  is assembled (and after ID normalization) and before any tool call/result.
+  `call` and `result` carry `callId`; `result` always carries boolean
+  `isError` and only carries `details` when a tool supplied them. Results are
+  yielded as each call finishes in sequential and parallel modes, while tool
+  messages are appended to history only after the batch in call order.
+  Parallel task promises are settled with rejection handlers so overlapping
+  failures never become unhandled rejections.
+- **Tool call IDs** — the first occurrence of a provider ID in a reply is
+  preserved; repeated IDs get suffixed, and missing/empty IDs get generated
+  `call_N` values, all checked against every provider ID in that reply to
+  avoid collisions. The assistant message in history is updated before push,
+  so each `toolCallId` result matches its call, including same-name parallel
+  calls.
+- **Tool context & outputs** — `ToolContext = { callId, signal? }` is passed as
+  the optional second `run(args, ctx)` argument (direct one-arg callers still
+  work). `ToolOutput = { text, isError?, details? }` sends `text` to the model
+  and surfaces `details` only on the result event. `StructuredToolResult`
+  (`{status, report}`) remains a separate opt-in type and still serializes to
+  JSON in tool history (non-`completed` statuses flag `isError`). Throws,
+  invalid JSON, non-object JSON shapes, unknown tools, validation failures,
+  budget/truncation refusals all set `isError: true`.
+- **Stop-reason length** — when `reply.stopReason === "length"` and the reply
+  contains tool calls, none run: call events are announced, each gets a
+  flagged result asking the model to resend the complete call, history gets
+  one tool message per id, and the loop continues to the next model step.
+- **Message preparation hook** — `TurnOptions.prepareMessages` runs before
+  every model request (regular and synthesis) and supplies the exact messages
+  sent; when present, built-in `trimToolResults` mutation is skipped. Without
+  the hook, default trimming stays in place.
+- **Argument validation** — `TurnOptions.validateArgs(toolDef, parsedArgs)`
+  runs after JSON/object parsing and before parallel-safety analysis. Its
+  returned object is used for call events, dispatch, summarization, and
+  `canParallel` vetoes. Throwing yields a flagged result and never invokes
+  `run`; invalid calls serialize the batch.
+- **Synthesis on tool budget** — once `maxToolCalls` is reached, the loop
+  appends all batch results, checks abort/model budget, then makes one extra
+  model request with `tools = []`. The shared `modelBudget` is consumed for
+  this call; if unavailable the loop ends with `model_calls` exhaustion and no
+  dispatch. Any tool calls in the synthesis reply are discarded (never run,
+  never left dangling in history); the synthesized assistant message and
+  usage are appended/emitted, `done.text` uses its content (or the legacy
+  budget-stop text when empty), and `exhaustedBudget` is
+  `{kind:"tool_calls", limit}`.
+- **Unlimited/zero knobs** — `maxSteps: Infinity` and `maxToolCalls: Infinity`
+  remove those caps; `maxNudges: 0` disables announcement nudges.
+- **Signal propagation** — the loop passes its signal in every `ToolContext`;
+  delegated worker wrappers forward the same context/signal to the underlying
+  tool and delegate tools propagate their caller signal into child
+  orchestration contexts when the context itself has none.
+- **Legacy compatibility** — one-argument tools, legacy `StructuredToolResult`
+  objects, positional `turn(history, tools, maxSteps, call)`, and
+  `runAgent`/`delegate_task` string results keep their previous shapes;
+  orchestration routing, tracing, shared budgets, structured outcomes, and
+  the recursive single-slot deadlock fix remain intact.
+
+### Changed observables (explicit)
+
+1. **Streaming timeout meaning** — streaming now has a 300 s idle timeout by
+   default reset on every chunk; `timeoutMs` no longer acts as a per-attempt
+   request timeout for streams and is only an optional total stream deadline.
+   `complete` keeps its 180 s default.
+2. **Parallel result event order** — parallel `result` events now arrive in
+   finish order instead of call order; model history tool messages remain in
+   call order.
