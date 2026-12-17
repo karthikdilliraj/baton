@@ -3,6 +3,7 @@
 // The model call is injectable (ModelCall) so tests can run fully offline.
 // v0.3: message events, finish-order results with call-order history, tool
 // context/output, arg validation, message hooks, tool-budget synthesis.
+import { inspectToolArgs } from "./args.js";
 import { trimToolResults } from "./context.js";
 import { complete, type AssistantMessage, type CompleteFn, type Message, type ToolCall, type ToolDef, type Usage } from "./llm.js";
 
@@ -121,15 +122,11 @@ export interface TurnOptions {
 
 /** Parse tool args defensively: bad JSON becomes an error the model can see. */
 function parseArgs(raw: string): Record<string, unknown> | string {
-  try {
-    const parsed: unknown = raw.trim() ? JSON.parse(raw) : {};
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return "Error: invalid tool arguments: expected a JSON object";
-    }
-    return parsed as Record<string, unknown>;
-  } catch (err) {
-    return `Error: invalid JSON arguments: ${(err as Error).message}`;
-  }
+  const inspected = inspectToolArgs(raw);
+  if (inspected.kind === "object") return inspected.value;
+  if (inspected.kind === "blank") return {};
+  if (inspected.kind === "non_object") return "Error: invalid tool arguments: expected a JSON object";
+  return `Error: invalid JSON arguments: ${inspected.message}`;
 }
 
 /** Detect "I will now do X" announcements that came with no tool call. */
@@ -361,7 +358,7 @@ export async function* turn(
       for (const p of truncated) {
         const output = `Error: the model reply was truncated (finish_reason=length), so tool call "${p.tc.name}" was not executed. Please resend the complete tool call.`;
         yield { kind: "result", callId: p.tc.id, name: p.tc.name, output, isError: true };
-        history.push({ role: "tool", toolCallId: p.tc.id, content: output, summary: firstLine(output) });
+        history.push({ role: "tool", toolCallId: p.tc.id, content: output, summary: firstLine(output), toolName: p.tc.name, isError: true });
       }
       continue;
     }
@@ -434,7 +431,7 @@ export async function* turn(
       const p = prepared[i];
       const outcome = outcomes[i]!;
       const summary = p.tool?.summarize?.(p.args, outcome.text) ?? firstLine(outcome.text);
-      history.push({ role: "tool", toolCallId: p.toolCall.id, content: outcome.text, summary });
+      history.push({ role: "tool", toolCallId: p.toolCall.id, content: outcome.text, summary, toolName: p.toolCall.name, isError: outcome.isError });
     }
 
     if (toolCallsUsed >= maxToolCalls) {

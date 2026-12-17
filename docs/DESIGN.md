@@ -15,6 +15,7 @@ loop.ts   turn(): async generator — the agent loop
 llm.ts    complete(): messages → next assistant message
   │         clean internal types, OpenAI wire format hidden inside
   ▼
+args.ts   shared tool-argument JSON-object test (loop parsing + wire replay)
 tools.ts  makeTools(workdir): read_file, write_file, list_dir, shell
             paths confined to the workspace; shell has a 30s timeout
 
@@ -144,8 +145,8 @@ child share no history, and siblings never talk directly.
 - **Usage** (input/output/cached tokens) is parsed per call and surfaced as
   `{kind:"usage"}` events.
 - **Cancellation** — caller `AbortSignal` threads through fetch and the loop.
-- **Retry** once on network failure or 5xx; 4xx and aborts never retry.
-  (v0.3 extends this with configurable retry/backoff and Retry-After below.)
+- **Retry** once by default for network failures, HTTP 408/429/5xx, and
+  temporary SSE failures before the first text delta. Caller aborts stop retries.
 - **Tool-call budget** — `maxToolCalls` per turn (default 25); calls past the
   budget are refused WITH a result (history stays protocol-valid). In v0.3 the
   turn then gets one tool-free synthesis request (see below).
@@ -288,3 +289,85 @@ child share no history, and siblings never talk directly.
 2. **Parallel result event order** — parallel `result` events now arrive in
    finish order instead of call order; model history tool messages remain in
    call order.
+
+## v0.3.1 handover 2
+
+### Shared parsing and wire replay
+
+- **One argument classifier** — `args.ts` exports `inspectToolArgs(raw)`,
+  returning `object` (parsed value), `blank`, `malformed` (with JSON error), or
+  `non_object`. `loop.ts` derives its existing behavior from it: blank runs with
+  `{}`, malformed returns `Error: invalid JSON arguments: ...`, and arrays,
+  primitives, and `null` return `Error: invalid tool arguments: expected a JSON
+  object`. `llm.ts` `toWire` uses the same classifier: valid JSON-object
+  argument strings are replayed byte for byte (whitespace, escapes, and key
+  order preserved); every other shape replays as `"{}"`. Stored `ToolCall.args`
+  are never mutated, so history remains inspectable and session files keep the
+  original text.
+- **Shared path** — `buildBody` maps every message through `toWire`, so
+  `complete`, `stream`, session reloads, and compaction requests all get fixed
+  wire arguments through the same function. Tests cover table cases, byte-exact
+  valid arguments, and a fake server that rejects invalid wire arguments with
+  400 while accepting a broken call's continuation and later turns.
+
+### HTTP error extraction
+
+- **Shared extractor** — `sseErrorMessage` and the HTTP error path both use
+  `errorMessageValue`, which recognizes a string error, an object `message`
+  (nested or top-level), and recursively nested `error` values. Both `complete`
+  and `stream` format failures as `Model API <status>: <message>`, parse the
+  whole body first, and only then shorten the extracted message to 300
+  characters. Plain text and unrecognized JSON fall back to raw body text.
+  `httpModelError` centralizes status, retryability, and `Retry-After` storage.
+
+### Terminal stream recovery
+
+- **Bounded grace after finish_reason** — the first non-empty `finish_reason`
+  marks the reply complete and arms one `graceTimer` of
+  `min(5 s, idleTimeoutMs)` (or 5 s when idle is infinite). It is never re-armed
+  by later chunks, so repeated keepalives cannot extend it. A trailing usage
+  chunk and `[DONE]` are still consumed within the window; when the window
+  expires or the reader fails at the transport layer, the stream recovers the
+  assembled message and any usage already parsed and cancels/releases the
+  reader. A shorter total `timeoutMs` bounds the grace period and returns the
+  completed reply when it expires after `finish_reason`.
+- **Preserved failures** — caller aborts abort the controller and throw the
+  abort reason even during grace. Explicit SSE `error` chunks still fail,
+  including after `finish_reason`. Silence before `finish_reason` still
+  triggers the retryable idle timeout.
+  Idle/grace timers and abort listeners are cleared in `finally`.
+
+### Temporary SSE errors
+
+- **Retryability rules** — `sseErrorRetryable` inspects the original error
+  payload: numeric (or numeric-string) `code`/`status` 408/429/5xx; symbolic
+  `type`/`code` containing overload or rate-limit markers (including
+  `overloaded_error` and `rate_limit_exceeded`, plus too-many-requests and
+  temporary-unavailability forms); or message text naming overload, rate
+  limiting, too many requests, or temporary unavailability. Generic
+  `server_error`/`api_error` alone is insufficient. `mentionsMalformedToolArgs`
+  runs first so malformed/invalid/unreadable/parse-failed tool-argument errors
+  stay nonretryable even with numeric or generic markers. The server message is
+  copied verbatim. Retries still require `!anyTextYielded`, so temporary errors
+  before text retry and errors after text throw with no additional request.
+
+### Tool message metadata
+
+- **`toolName` and `isError`** — the tool message variant gains optional
+  `toolName?: string` and `isError?: boolean`. The loop sets both on every
+  committed tool result: normal execution (success and `ToolOutput`/throw
+  outcomes), unknown tools, malformed/validation failures, truncated
+  `stopReason: "length"` refusals, and budget refusals. `toWire` emits only
+  `role`, `tool_call_id`, and `content`; `fromWire` preserves the fields when
+  present on internally stored messages, and session validation accepts them
+  optionally so old session files load unchanged.
+
+### Resumable failed turns
+
+- **Same-history retry** — a model failure thrown before `history.push(reply)`
+  (including a retryable stream error after partial text deltas) leaves no
+  partial assistant message in `history`. Calling `turn()` again with the same
+  history and no new user message sends the same wire messages; the UI can
+  clear partial output before retrying. Failures after a committed tool batch
+  leave the assistant tool-call message and tool results in place and resend
+  the identical failed request history on retry. The README shows the pattern.

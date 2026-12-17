@@ -59,6 +59,34 @@ for await (const ev of turn(history, makeTools(process.cwd()))) {
 events you render however you like. (Shell is disabled unless you pass a
 `confirmShell` hook; read/list work out of the box.)
 
+**Resuming after a partial stream failure:**
+
+```ts
+import { ModelError, stream, turn, type Message, type ModelCall } from "baton";
+
+const history: Message[] = [/* system + user */];
+const call: ModelCall = (messages, tools, opts) => stream(messages, tools, opts);
+
+for (let attempt = 0; attempt < 2; attempt++) {
+  try {
+    for await (const ev of turn(history, tools, { call })) {
+      if (ev.kind === "delta") renderToken(ev.text);
+      else if (ev.kind === "done") renderDone(ev.text);
+    }
+    break;
+  } catch (err) {
+    if (!(err instanceof ModelError && err.retryable)) throw err;
+    renderReset(); // UI can discard partial output; history has no partial reply
+    // Retry the same history; do not append another user message.
+  }
+}
+```
+
+When a retryable `ModelError` is thrown after partial text, the partial assistant
+reply was never committed to `history`; the next `turn()` sends the exact same
+wire messages. A failure after a completed tool batch also leaves that batch in
+history, and the retry resends the same messages from the failed model request.
+
 **Multi-agent — add a registry and a delegate tool:**
 
 ```ts
@@ -157,12 +185,12 @@ the CLI, `--max-model-calls N` creates one shared budget per top-level turn.
 | `baseURL`, `apiKey`, `model`, `maxTokens`, `thinking`, `dataRetention`, `toolChoice`, `extraBody` | env / unset | Existing endpoint, thinking, routing, and escape-hatch fields. |
 | `signal` | none | Cancels a call or turn; user cancellation is never retried. |
 | `sanitize` | `true` | Strips prose tool calls (` ```tool_call ``` `, `<tool_call>…`) and trims; `false` returns raw text exactly and preserves textual-only tool calls. |
-| `retry` | `{ maxRetries: 1, baseDelayMs: 300 }` | Exponential backoff for HTTP 408/429/5xx and network failures. `Retry-After` (delta seconds or HTTP date) is honored and capped at 30 s; waits abort with `signal`. |
+| `retry` | `{ maxRetries: 1, baseDelayMs: 300 }` | Exponential backoff for HTTP 408/429/5xx, network failures, and temporary SSE errors. `Retry-After` (delta seconds or HTTP date) is honored and capped at 30 s; waits abort with `signal`. |
 | `timeoutMs` | complete: `180000`; stream: none | For streaming this is a **total** timeout only when supplied; streams otherwise have no total limit. |
-| `idleTimeoutMs` | `300000` | Streaming only: resets on every received chunk; a silent stream fails with a retryable `ModelError`. |
+| `idleTimeoutMs` | `300000` | Streaming only: resets on every received chunk; a silent stream fails with a retryable `ModelError`. After `finish_reason`, a bounded terminal grace (up to 5 s, capped by this value if shorter) still collects usage and `[DONE]`. |
 | `onRequest` | none | Receives the final request `body` (no credentials) before dispatch. |
 
-New model results carry optional `stopReason` (`"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`, `"unknown"`) and `rawStopReason` (the provider's original string). Neither is sent back in `toWire`; sessions preserve them. Failures use `ModelError` with optional `status` and explicit `retryable`. SSE tool-call fragments assemble by `index`, then by `id` (unseen starts, seen resumes), else append to the latest call; missing ids get unique generated ones. Streams accept `finish_reason` or `[DONE]` individually, process a final line without a newline, and flush `TextDecoder`. An SSE error chunk fails even after text.
+New model results carry optional `stopReason` (`"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`, `"unknown"`) and `rawStopReason` (the provider's original string). Neither is sent back in `toWire`; sessions preserve them. Failures use `ModelError` with optional `status` and explicit `retryable`. SSE tool-call fragments assemble by `index`, then by `id` (unseen starts, seen resumes), else append to the latest call; missing ids get unique generated ones. Streams accept `finish_reason` or `[DONE]` individually, process a final line without a newline, and flush `TextDecoder`. An SSE error chunk always fails even after text (temporary overload/rate-limit errors remain retryable only before text is yielded, per v0.3.1). On `finish_reason`, streams open a bounded grace window for trailing usage/`[DONE]` and recover the completed reply on silence or transport failure after the terminal marker.
 
 `TurnOptions` (plus legacy `turn(history, tools, maxSteps, call)`):
 
@@ -178,6 +206,15 @@ New model results carry optional `stopReason` (`"stop"`, `"length"`, `"tool_call
 Loop events are now: `delta`, `message` (every model reply before tools), `say`, `call` (`callId`, `name`, `args`), `result` (`callId`, `name`, `output`, `isError`, optional `details`), `usage`, `done`. Tools receive `run(args, ctx)` with optional `ToolContext` (`{ callId, signal }`), and may return a string, `ToolOutput` (`{ text, isError?, details? }`; `details` is event-only), or legacy `StructuredToolResult` (`{ status, report }`, still JSON in model history). Provider tool-call IDs are preserved and duplicates/missing IDs are uniquified per reply while keeping call/result history paired. On `stopReason: "length"`, all tool calls in that reply are refused with flagged results asking for a resend; the turn continues.
 
 **Changed observables in v0.3:** streaming uses an idle timeout (300 s default, reset per chunk) and applies `timeoutMs` only as an optional caller-supplied total timeout (complete keeps its 180 s default); and parallel `result` events are now emitted as each tool finishes (finish order), while tool results in model history remain ordered by tool-call order.
+
+## Handover 2 changes (v0.3.1)
+
+- **Shared tool-argument replay** — one JSON-object test (`src/args.ts`) is used by both loop parsing and `toWire`. Valid object argument strings are replayed byte for byte (whitespace and key order included); malformed JSON, blank or empty text, arrays, primitives, and `null` replay as `{}`. All stored history arguments stay unchanged for inspection. Loop behavior is unchanged: blank input runs with `{}`, while malformed and non-object input is refused with an error result. Complete, stream, sessions, and compaction share `toWire`, so stored bad arguments no longer trigger provider 400s on continuation or later turns.
+- **HTTP error extraction** — `complete` and `stream` both format failures as `Model API <status>: <message>`, using the shared SSE extractor for JSON `error.message` (nested or top-level `message`) or a string `error`. The whole body is parsed before the extracted message is shortened to 300 characters; plain-text and unrecognized bodies keep the raw-body fallback. `ModelError.status` and HTTP retryability/`Retry-After` behavior are unchanged.
+- **Terminal stream recovery** — `finish_reason` marks the reply complete. Baton waits up to five seconds for usage and `[DONE]`, within the configured idle and total timeouts. If that wait expires or the connection fails, Baton returns the completed reply with any usage it received. Caller aborts and explicit SSE errors still throw. Silence before `finish_reason` still triggers a retryable idle timeout.
+- **Temporary SSE errors** — SSE `error` chunks are retryable when they carry numeric HTTP-equivalent `code`/`status` 408/429/5xx, a clear overloaded/rate-limit symbolic `type`/`code` (`overloaded_error`, `rate_limit_exceeded`, ...), or a message identifying overload, rate limiting, too many requests, or temporary unavailability. Generic `server_error`/`api_error` alone is not enough; malformed or unreadable tool-argument errors stay nonretryable even with generic or numeric markers. The exact server message is preserved, and automatic retries remain limited to before any text delta is yielded.
+- **Tool message metadata** — committed `role: "tool"` messages carry optional `toolName` and boolean `isError` for every outcome (successes, `ToolOutput` errors, throws, unknown tools, cut-off/truncated calls, budget refusals). Both fields are omitted from `toWire`, preserved through session save/load and `fromWire` for internally stored history, and optional in older sessions.
+- **Resuming failed turns** — a retryable `ModelError` thrown after partial streamed text leaves no partial assistant message in `history`; retrying `turn()` on the same history without a new user message sends identical wire messages. The README example shows a UI discarding partial output before retrying; failures after a committed tool batch are also resumable on the same history.
 
 ## CLI reference
 

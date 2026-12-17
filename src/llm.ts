@@ -1,6 +1,7 @@
 // The model layer: one function that turns a conversation into the next message.
 // Internally we use clean camelCase types; the OpenAI wire format stays in here.
 // v0.3: finish reasons, typed ModelError, retries/backoff, idle streams, hooks.
+import { inspectToolArgs } from "./args.js";
 
 export type ToolCall = { id: string; name: string; args: string };
 
@@ -25,9 +26,10 @@ export type Message =
       stopReason?: StopReason;
       rawStopReason?: string;
     }
-  | { role: "tool"; toolCallId: string; content: string; summary?: string };
+  | { role: "tool"; toolCallId: string; content: string; summary?: string; toolName?: string; isError?: boolean };
 
 export type AssistantMessage = Extract<Message, { role: "assistant" }>;
+export type ToolMessage = Extract<Message, { role: "tool" }>;
 
 export interface ToolDef {
   name: string;
@@ -96,6 +98,11 @@ function resolveConfig(opts: CallOptions = {}): { url: string; key: string; mode
   return { url: `${base}/chat/completions`, key, model };
 }
 
+function wireToolArgs(raw: string): string {
+  // Only valid JSON-object strings are replayed verbatim; everything else becomes {}.
+  return inspectToolArgs(raw).kind === "object" ? raw : "{}";
+}
+
 /** Convert our messages to the API shape. Empty assistant replies are omitted
  * (Ollama rejects content:null with no tool calls). Thinking is replayed in
  * the field it arrived in. Internal-only fields never leak to the wire. */
@@ -109,7 +116,7 @@ export function toWire(m: Message): Record<string, unknown> | null {
       wire.tool_calls = m.toolCalls!.map((c) => ({
         id: c.id,
         type: "function",
-        function: { name: c.name, arguments: c.args },
+        function: { name: c.name, arguments: wireToolArgs(c.args) },
       }));
     }
     if (m.thinking) wire[m.thinkingField ?? "reasoning_content"] = m.thinking;
@@ -168,8 +175,10 @@ export function fromWire(stored: unknown[]): Message[] {
       if (typeof id !== "string" || typeof m.content !== "string") {
         throw new Error(`fromWire: message ${i} (tool) needs tool_call_id and content`);
       }
-      const out: Message = { role: "tool", toolCallId: id, content: m.content };
-      if (typeof m.summary === "string") (out as { summary?: string }).summary = m.summary;
+      const out: ToolMessage = { role: "tool", toolCallId: id, content: m.content };
+      if (typeof m.summary === "string") out.summary = m.summary;
+      if (typeof m.toolName === "string") out.toolName = m.toolName;
+      if (typeof m.isError === "boolean") out.isError = m.isError;
       return out;
     }
     throw new Error(`fromWire: message ${i} has unknown role '${String(role)}'`);
@@ -278,6 +287,7 @@ function toAssistant(m: WireReply, usage?: Usage, sanitize = true, finishReason?
 // --- retries, deadlines, and aborts -------------------------------------------
 const MAX_RETRY_DELAY_MS = 30_000;
 const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+const TERMINAL_GRACE_MS = 5000;
 const retryAfterStore = new WeakMap<ModelError, number>();
 
 function isRetryableStatus(status: number): boolean {
@@ -397,21 +407,99 @@ function streamFailureMessage(err: unknown): string {
   return String(err);
 }
 
-function sseErrorMessage(error: unknown): string {
+function errorMessageValue(error: unknown): string | undefined {
   if (typeof error === "string") return error;
   if (error && typeof error === "object") {
     const e = error as Record<string, unknown>;
     if (typeof e.message === "string") return e.message;
-    if (e.error && typeof e.error === "object") {
-      const nested = e.error as Record<string, unknown>;
-      if (typeof nested.message === "string") return nested.message;
+    if (e.error !== undefined) {
+      const nested = errorMessageValue(e.error);
+      if (nested !== undefined) return nested;
     }
   }
+  return undefined;
+}
+
+function sseErrorMessage(error: unknown): string {
+  const extracted = errorMessageValue(error);
+  if (extracted !== undefined) return extracted;
   try {
     return JSON.stringify(error) ?? "Model stream error";
   } catch {
     return "Model stream error";
   }
+}
+
+function httpErrorMessage(body: string): string {
+  let message: string | undefined;
+  try {
+    message = errorMessageValue(JSON.parse(body));
+  } catch {
+    // Plain or non-JSON bodies fall back to raw text below.
+  }
+  return (message ?? body).slice(0, 300);
+}
+
+function httpModelError(status: number, body: string, headers: Headers): ModelError {
+  const err = new ModelError(`Model API ${status}: ${httpErrorMessage(body)}`, {
+    retryable: isRetryableStatus(status),
+    status,
+  });
+  const retryAfter = parseRetryAfter(headers.get("retry-after"));
+  if (retryAfter !== undefined) retryAfterStore.set(err, retryAfter);
+  return err;
+}
+
+const TEMPORARY_SSE_MESSAGE =
+  /\boverload(?:ed|ing)?\b|\brate[\s_-]?limit(?:ed|ing|s)?\b|\btoo many requests\b|\btemporar(?:y|ily)[\s_-]+(?:unavailab\w*|not available)\b|\bservice[\s_-]+unavailable\b/i;
+
+function mentionsMalformedToolArgs(message: string): boolean {
+  const lower = message.toLowerCase();
+  const bad =
+    /\b(malformed|unreadable|invalid|unparseable|unparsable|corrupt|truncated|ill-formed)\b/.test(lower) ||
+    /\bnot\s+(?:valid|readable|parseable|parsable|a\s+json\s+object)\b/.test(lower) ||
+    /\b(?:unable to|could not|cannot|can't|failed to)\s+(?:be\s+)?(?:parse|read|decode|load|deserialize)/.test(lower) ||
+    /\b(?:parse|parsing|syntax|json)\s+error\b/.test(lower);
+  if (!bad) return false;
+  const toolArgs =
+    /\btool[\s_-]*(?:(?:call|use)[\s_-]*)?arguments?\b/.test(lower) ||
+    /\btool[\s_-]*args?\b/.test(lower);
+  const genericArgs = /\b(?:arguments?|args)\b/.test(lower) && /\b(?:tool|tool_calls?|function|call)\b/.test(lower);
+  return toolArgs || genericArgs;
+}
+
+function isRetryableSymbol(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const v = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (!v) return false;
+  return (
+    v.includes("overload") ||
+    v.includes("rate_limit") ||
+    v.includes("ratelimit") ||
+    v === "too_many_requests" ||
+    v.includes("temporarily_unavailable") ||
+    v.includes("temporary_unavailable")
+  );
+}
+
+function sseErrorRetryable(error: unknown): boolean {
+  const message = errorMessageValue(error) ?? "";
+  if (mentionsMalformedToolArgs(message)) return false;
+  if (TEMPORARY_SSE_MESSAGE.test(message)) return true;
+  const objects: Record<string, unknown>[] = [];
+  const add = (value: unknown) => {
+    if (value && typeof value === "object" && !Array.isArray(value)) objects.push(value as Record<string, unknown>);
+  };
+  add(error);
+  if (error && typeof error === "object") add((error as Record<string, unknown>).error);
+  for (const obj of objects) {
+    for (const field of [obj.status, obj.code]) {
+      if (typeof field === "number" && isRetryableStatus(field)) return true;
+      if (typeof field === "string" && /^\d{3}$/.test(field.trim()) && isRetryableStatus(Number(field.trim()))) return true;
+    }
+    if (isRetryableSymbol(obj.type) || isRetryableSymbol(obj.code)) return true;
+  }
+  return false;
 }
 
 /** Send the conversation, get the next assistant message. */
@@ -466,13 +554,7 @@ export async function complete(messages: Message[], tools: ToolDef[] = [], opts:
           if (controller.signal.aborted && controller.signal.reason instanceof ModelError) throw controller.signal.reason;
         }
         if (opts.signal?.aborted) throw abortReason(opts.signal);
-        const err = new ModelError(`Model API ${res.status}: ${text.slice(0, 300)}`, {
-          retryable: isRetryableStatus(res.status),
-          status: res.status,
-        });
-        const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
-        if (retryAfter !== undefined) retryAfterStore.set(err, retryAfter);
-        throw err;
+        throw httpModelError(res.status, text, res.headers);
       }
       let data: { choices?: Array<{ message?: WireReply; finish_reason?: string | null }>; usage?: Record<string, unknown> };
       try {
@@ -568,33 +650,50 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
       opts.onRequest?.(body);
       const controller = new AbortController();
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
       let reader: { cancel(): Promise<void>; releaseLock(): void } | undefined;
+      let finishSeen = false;
+      let doneSeen = false;
+      let reachedEof = false;
+      let failure: ModelError | undefined;
+
+      let content = "";
+      let thinking = "";
+      let thinkingField: string | undefined;
+      let usage: Usage | undefined;
+      let finishRaw: string | undefined;
+      const decoder = new TextDecoder();
+      let buffer = "";
+      type FragmentEntry = { id: string; name: string; args: string; index?: number };
+      const entries: FragmentEntry[] = [];
+      const byIndex = new Map<number, FragmentEntry>();
+      const byId = new Map<string, FragmentEntry>();
+      let latestCall: FragmentEntry | undefined;
+      const pending: string[] = [];
+
       const armIdle = () => {
         if (!Number.isFinite(idleTimeoutMs)) return;
         if (idleTimer !== undefined) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
-          if (!controller.signal.aborted) {
-            controller.abort(new ModelError(`Model stream idle timeout after ${idleTimeoutMs}ms`, { retryable: true }));
-          }
+          if (controller.signal.aborted) return;
+          controller.abort(new ModelError(`Model stream idle timeout after ${idleTimeoutMs}ms`, { retryable: true }));
         }, Math.max(0, idleTimeoutMs));
       };
       const clearIdle = () => {
         if (idleTimer !== undefined) { clearTimeout(idleTimer); idleTimer = undefined; }
       };
+      const clearGrace = () => {
+        if (graceTimer !== undefined) { clearTimeout(graceTimer); graceTimer = undefined; }
+      };
+      const startGrace = () => {
+        if (graceTimer !== undefined) return;
+        const delay = Number.isFinite(idleTimeoutMs)
+          ? Math.min(TERMINAL_GRACE_MS, Math.max(0, idleTimeoutMs))
+          : TERMINAL_GRACE_MS;
+        graceTimer = setTimeout(() => controller.abort(), delay);
+      };
       const unlinkUser = forwardAbort(opts.signal, controller);
       const unlinkTotal = forwardAbort(totalController?.signal, controller, () => totalController?.signal.reason);
-      let reachedEof = false;
-      let failure: unknown;
-      let assembled:
-        | {
-            content: string;
-            thinking: string;
-            thinkingField: string | undefined;
-            usage: Usage | undefined;
-            finishRaw: string | undefined;
-            calls: AssembledCall[];
-          }
-        | undefined;
 
       try {
         armIdle();
@@ -623,33 +722,11 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
             if (controller.signal.aborted && controller.signal.reason instanceof ModelError) throw controller.signal.reason;
           }
           if (opts.signal?.aborted) throw abortReason(opts.signal);
-          const err = new ModelError(`Model API ${res.status}: ${text.slice(0, 300)}`, {
-            retryable: isRetryableStatus(res.status),
-            status: res.status,
-          });
-          const retryAfter = parseRetryAfter(res.headers.get("retry-after"));
-          if (retryAfter !== undefined) retryAfterStore.set(err, retryAfter);
-          throw err;
+          throw httpModelError(res.status, text, res.headers);
         }
         if (!res.body) throw new ModelError("Model API returned no body", { retryable: true });
         const bodyReader = res.body.getReader();
         reader = bodyReader;
-
-        let content = "";
-        let thinking = "";
-        let thinkingField: string | undefined;
-        let usage: Usage | undefined;
-        let finishRaw: string | undefined;
-        let finishSeen = false;
-        let doneSeen = false;
-        const decoder = new TextDecoder();
-        let buffer = "";
-        type FragmentEntry = { id: string; name: string; args: string; index?: number };
-        const entries: FragmentEntry[] = [];
-        const byIndex = new Map<number, FragmentEntry>();
-        const byId = new Map<string, FragmentEntry>();
-        let latestCall: FragmentEntry | undefined;
-        const pending: string[] = [];
 
         const processLine = (rawLine: string) => {
           const line = rawLine.trim();
@@ -664,13 +741,16 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
             return;
           }
           if (chunk && typeof chunk === "object" && chunk.error !== undefined && chunk.error !== null) {
-            throw new ModelError(sseErrorMessage(chunk.error), { retryable: false });
+            throw new ModelError(sseErrorMessage(chunk.error), { retryable: sseErrorRetryable(chunk.error) });
           }
           if (chunk?.usage) usage = parseUsage(chunk.usage);
           const choice = chunk?.choices?.[0];
           if (choice?.finish_reason !== undefined && choice.finish_reason !== null && choice.finish_reason !== "") {
             finishRaw = typeof choice.finish_reason === "string" ? choice.finish_reason : String(choice.finish_reason);
-            finishSeen = true;
+            if (!finishSeen) {
+              finishSeen = true;
+              startGrace();
+            }
           }
           const delta = choice?.delta;
           if (!delta) return;
@@ -722,9 +802,17 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
         };
 
         for (;;) {
-          armIdle();
-          const { done, value } = await withAbort(bodyReader.read(), controller.signal);
-          clearIdle();
+          if (!finishSeen) armIdle();
+          let result: Awaited<ReturnType<typeof bodyReader.read>>;
+          try {
+            result = await withAbort(bodyReader.read(), controller.signal);
+          } catch (err) {
+            if (finishSeen && !opts.signal?.aborted) break;
+            throw err;
+          } finally {
+            clearIdle();
+          }
+          const { done, value } = result;
           if (done) { reachedEof = true; break; }
           buffer += decoder.decode(value, { stream: true });
           let nl: number;
@@ -756,43 +844,11 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
         if (!doneSeen && !finishSeen) {
           throw new ModelError("Model stream ended before completion (no finish_reason or [DONE])", { retryable: true });
         }
-
-        const reserved = new Set(entries.map((e) => e.id).filter((id) => id.length > 0));
-        const used = new Set<string>();
-        let generated = 1;
-        for (const e of entries) {
-          if (!e.id) {
-            do {
-              e.id = `call_${generated++}`;
-            } while (reserved.has(e.id) || used.has(e.id));
-          }
-          used.add(e.id);
-        }
-        const ordered = entries
-          .map((entry, position) => ({ entry, position }))
-          .sort((a, b) => {
-            if (a.entry.index !== undefined && b.entry.index !== undefined) return a.entry.index - b.entry.index;
-            if (a.entry.index !== undefined) return -1;
-            if (b.entry.index !== undefined) return 1;
-            return a.position - b.position;
-          })
-          .map((x) => x.entry);
-        assembled = {
-          content,
-          thinking,
-          thinkingField,
-          usage,
-          finishRaw,
-          calls: ordered.filter((c) => c.name).map((c) => ({ id: c.id, name: c.name, args: c.args })),
-        };
       } catch (err) {
-        if (controller.signal.aborted && controller.signal.reason instanceof ModelError) {
-          failure = controller.signal.reason;
-        } else {
-          failure = err;
-        }
+        failure = err instanceof ModelError ? err : new ModelError(`Model stream error: ${streamFailureMessage(err)}`, { retryable: true });
       } finally {
         clearIdle();
+        clearGrace();
         unlinkUser();
         unlinkTotal();
         if (reader) {
@@ -803,31 +859,45 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
         }
       }
 
-      if (failure !== undefined) {
-        if (opts.signal?.aborted) throw abortReason(opts.signal);
-        let err: ModelError;
-        if (failure instanceof ModelError) {
-          err = failure;
-        } else {
-          err = new ModelError(`Model stream error: ${streamFailureMessage(failure)}`, { retryable: true });
-        }
-        if (!anyTextYielded && err.retryable && attempt < retry.maxRetries) {
-          await abortableSleep(retryDelay(attempt, opts, err), opts.signal, totalController?.signal);
+      if (opts.signal?.aborted) throw abortReason(opts.signal);
+      if (failure) {
+        if (!anyTextYielded && failure.retryable && attempt < retry.maxRetries) {
+          await abortableSleep(retryDelay(attempt, opts, failure), opts.signal, totalController?.signal);
           continue;
         }
-        throw err;
+        throw failure;
       }
 
-      if (!assembled) throw new ModelError("Model stream produced no result", { retryable: false });
-      const rawContent = assembled.content.length > 0 ? assembled.content : null;
+      const reserved = new Set(entries.map((e) => e.id).filter((id) => id.length > 0));
+      const used = new Set<string>();
+      let generated = 1;
+      for (const e of entries) {
+        if (!e.id) {
+          do {
+            e.id = `call_${generated++}`;
+          } while (reserved.has(e.id) || used.has(e.id));
+        }
+        used.add(e.id);
+      }
+      const ordered = entries
+        .map((entry, position) => ({ entry, position }))
+        .sort((a, b) => {
+          if (a.entry.index !== undefined && b.entry.index !== undefined) return a.entry.index - b.entry.index;
+          if (a.entry.index !== undefined) return -1;
+          if (b.entry.index !== undefined) return 1;
+          return a.position - b.position;
+        })
+        .map((x) => x.entry);
+      const calls: AssembledCall[] = ordered.filter((c) => c.name).map((c) => ({ id: c.id, name: c.name, args: c.args }));
+      const rawContent = content.length > 0 ? content : null;
       const out: AssistantMessage = {
         role: "assistant",
         content: sanitize ? (rawContent ? sanitizeAnswer(rawContent) : null) : rawContent,
-        toolCalls: assembled.calls.length ? assembled.calls : undefined,
+        toolCalls: calls.length ? calls : undefined,
       };
-      if (assembled.thinking) { out.thinking = assembled.thinking; out.thinkingField = assembled.thinkingField; }
-      if (assembled.usage) out.usage = assembled.usage;
-      Object.assign(out, stopFields(assembled.finishRaw));
+      if (thinking) { out.thinking = thinking; out.thinkingField = thinkingField; }
+      if (usage) out.usage = usage;
+      Object.assign(out, stopFields(finishRaw));
       return out;
     }
   } finally {

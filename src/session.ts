@@ -44,7 +44,9 @@ function isMessage(m: unknown): m is Message {
       return (
         typeof msg.toolCallId === "string" &&
         typeof msg.content === "string" &&
-        (msg.summary === undefined || typeof msg.summary === "string")
+        (msg.summary === undefined || typeof msg.summary === "string") &&
+        (msg.toolName === undefined || typeof msg.toolName === "string") &&
+        (msg.isError === undefined || typeof msg.isError === "boolean")
       );
     default:
       return false;
