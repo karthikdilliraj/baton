@@ -8,6 +8,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { makeDelegateTool, newContext, type DelegateLifecycleEvent } from "./agent.js";
 import { buildRegistry } from "./agents.js";
+import { createAnthropicClient, type AnthropicThinking } from "./anthropic.js";
 import { defaultContextOptions, estimateTokens, manageContext } from "./context.js";
 import { createClient, type Message, type ThinkingOptions } from "./llm.js";
 import { createModelBudget, fromComplete, turn, type Event, type ModelCall, type Tool } from "./loop.js";
@@ -16,6 +17,7 @@ import { makeTools } from "./tools.js";
 
 const argv = process.argv.slice(2);
 let useStream = true;
+let provider: string | undefined = "openai";
 let allowAllShell = false;
 let multi = false;
 let sessionName: string | undefined;
@@ -26,6 +28,8 @@ let maxModelCallsArg: number | undefined;
 const rest: string[] = [];
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--no-stream") useStream = false;
+  else if (argv[i] === "--provider") provider = argv[++i];
+  else if (argv[i].startsWith("--provider=")) provider = argv[i].slice("--provider=".length);
   else if (argv[i] === "--yes") allowAllShell = true;
   else if (argv[i] === "--multi") multi = true;
   else if (argv[i] === "--trace" || argv[i] === "--trace-delegates") traceDelegates = true;
@@ -43,8 +47,22 @@ if (maxModelCallsArg !== undefined && (!Number.isInteger(maxModelCallsArg) || ma
   console.error("--max-model-calls must be a non-negative integer");
   process.exit(1);
 }
+if (provider !== "openai" && provider !== "anthropic") {
+  console.error("--provider must be openai or anthropic");
+  process.exit(1);
+}
 let thinking: ThinkingOptions | undefined;
-if (thinkingArg) {
+let anthropicThinking: AnthropicThinking | undefined;
+if (thinkingArg && provider === "anthropic") {
+  if (thinkingArg === "adaptive") anthropicThinking = { type: "adaptive" };
+  else if (thinkingArg === "disabled") anthropicThinking = { type: "disabled" };
+  else if (/^\d+$/.test(thinkingArg) && Number(thinkingArg) >= 1024) {
+    anthropicThinking = { type: "enabled", budget_tokens: Number(thinkingArg) };
+  } else {
+    console.error("Anthropic --thinking must be adaptive, disabled, or a token budget of at least 1024");
+    process.exit(1);
+  }
+} else if (thinkingArg) {
   const [format, effort] = thinkingArg.split(":") as [string, string | undefined];
   if (format === "qwen") thinking = { format: "qwen" };
   else if (format === "openai") thinking = { format: "openai", effort: (effort as ThinkingOptions["effort"]) ?? "medium" };
@@ -60,7 +78,9 @@ if (sessionName !== undefined && !/^[a-zA-Z0-9_-]+$/.test(sessionName)) {
 }
 const sessionFile = sessionName ? path.join(".sessions", `${sessionName}.json`) : undefined;
 const oneShot = rest.join(" ").trim();
-const client = createClient({ thinking, maxTokens: maxTokensArg });
+const client = provider === "anthropic"
+  ? createAnthropicClient({ thinking: anthropicThinking, maxTokens: maxTokensArg })
+  : createClient({ thinking, maxTokens: maxTokensArg });
 const call: ModelCall = useStream ? client.stream : fromComplete(client.complete);
 
 // --- input: one readline, a line queue, consumers pull ---------------------
@@ -133,6 +153,9 @@ const tools: Tool[] = [
 
 // --- multi-agent mode ---------------------------------------------------------
 const registry = multi ? buildRegistry(process.cwd(), { confirmShell }) : undefined;
+if (provider === "anthropic" && registry) {
+  for (const spec of registry.values()) spec.model ??= call;
+}
 
 function renderChildEvent(agentPath: string, ev: Event): void {
   const depth = agentPath.split("/").length - 1;
@@ -228,7 +251,9 @@ async function runTurn(input: string): Promise<void> {
         printed = false;
       }
     }
-    const { compacted, dropped } = await manageContext(history, defaultContextOptions);
+    const { compacted, dropped } = await manageContext(
+      history, defaultContextOptions, provider === "anthropic" ? (messages) => client.complete(messages) : undefined,
+    );
     if (compacted) console.log("(context: older turns compacted into a summary)");
     if (dropped > 0) console.log(`(context: dropped ${dropped} old turn(s) to fit the budget)`);
     console.log(`(context: ~${estimateTokens(history)} tokens · api: in ${usage.input} / out ${usage.output} / cached ${usage.cached})\n`);

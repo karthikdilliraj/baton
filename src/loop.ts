@@ -65,7 +65,7 @@ export type ModelCall = (
 ) => AsyncGenerator<string, AssistantMessage>;
 
 /** Adapt a plain promise-based complete() into a ModelCall. */
-export function fromComplete(fn: CompleteFn): ModelCall {
+export function fromComplete(fn: CompleteFn<{ signal?: AbortSignal }>): ModelCall {
   return async function* (messages, tools, opts) {
     return await fn(messages, tools, opts);
   };

@@ -7,8 +7,8 @@ LLM into an agent: send the conversation and tool definitions to the model,
 execute the tool calls it requests, feed the results back, and repeat until it
 produces a final answer. Ships with workspace-safe tools, streaming output,
 context management, persistent sessions, and multi-agent orchestration with
-operator approval gates. Zero runtime dependencies; runs on Bun using
-Node-compatible built-ins, and works with any OpenAI-compatible API.
+operator approval gates. Baton runs on Bun with zero runtime dependencies.
+It supports OpenAI-compatible endpoints and the native Claude Messages API.
 
 ## Quick start
 
@@ -35,6 +35,51 @@ AGENT_MODEL=gpt-4o-mini
 
 Or just chat: `bun start` opens a streaming REPL (`exit` to quit, `reset` to
 clear history).
+
+## Claude through the Anthropic Messages API
+
+Set `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` in `.env`, then run:
+
+```bash
+bun start -- --provider anthropic "What files are in this directory?"
+```
+
+The CLI also accepts `--no-stream`, `--multi`, `--max-tokens`, and
+`--thinking adaptive` for supported models. A numeric `--thinking` value sets
+a manual thinking budget on models that support it.
+
+Use `createAnthropicClient` in your app to opt into prompt caching and thinking:
+
+```ts
+import { createAnthropicClient, turn, type Message } from "baton";
+
+const claude = createAnthropicClient({
+  thinking: { type: "adaptive" },
+  cacheControl: { type: "ephemeral" },
+});
+const history: Message[] = [{ role: "user", content: "Summarize the work so far." }];
+
+for await (const ev of turn(history, [], { call: claude.stream })) {
+  if (ev.kind === "done") console.log(ev.text);
+}
+```
+
+Pass `fromComplete(claude.complete)` as `call` for a non-streaming turn. The
+client uses `model`, `apiKey`, and `baseURL` options or their environment
+equivalents. It defaults to `https://api.anthropic.com/v1/messages`, API version
+`2026-10-21`, and `maxTokens: 4096`. Use `apiVersion` or
+`ANTHROPIC_API_VERSION` to select another version. `beta` takes optional beta
+header values. `retry`, `timeoutMs`, `idleTimeoutMs`, `signal`, and `onRequest`
+work with the native client. Claude text is kept as emitted unless you set
+`sanitize: true`.
+
+Baton groups client tool results into Claude's `tool_result` blocks and
+persists signed and redacted thinking blocks in sessions for replay. Text
+deltas include only visible answer text. `usage.input` includes cache reads,
+cache writes, and uncached input, and `usage.cached` counts cache reads.
+[Claude Messages API](https://platform.claude.com/docs/en/api/http/messages) ·
+[Extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) ·
+[Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 
 ## Use as a library
 

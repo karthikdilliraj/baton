@@ -2,6 +2,12 @@
 // Internally we use clean camelCase types; the OpenAI wire format stays in here.
 // v0.3: finish reasons, typed ModelError, retries/backoff, idle streams, hooks.
 import { inspectToolArgs } from "./args.js";
+import {
+  abortableSleep, abortReason, DEFAULT_IDLE_TIMEOUT_MS, forwardAbort, httpModelError, ModelError,
+  retryDelay, retrySettings, sseErrorMessage, sseErrorRetryable, streamFailureMessage, withAbort,
+} from "./model-transport.js";
+
+export { ModelError } from "./model-transport.js";
 
 export type ToolCall = { id: string; name: string; args: string };
 
@@ -12,6 +18,13 @@ export interface Usage {
 }
 
 export type StopReason = "stop" | "length" | "tool_calls" | "content_filter" | "unknown";
+
+export type AnthropicContentBlock = { type: string } & Record<string, unknown>;
+
+export function isAnthropicContent(value: unknown): value is AnthropicContentBlock[] {
+  return Array.isArray(value) && value.every((block) =>
+    block && typeof block === "object" && !Array.isArray(block) && typeof block.type === "string");
+}
 
 export type Message =
   | { role: "system"; content: string }
@@ -25,6 +38,7 @@ export type Message =
       usage?: Usage;
       stopReason?: StopReason;
       rawStopReason?: string;
+      anthropicContent?: AnthropicContentBlock[];
     }
   | { role: "tool"; toolCallId: string; content: string; summary?: string; toolName?: string; isError?: boolean };
 
@@ -65,23 +79,11 @@ export interface CallOptions {
 }
 
 /** Anything that can produce the next assistant message (real API or a mock). */
-export type CompleteFn = (
+export type CompleteFn<Options = CallOptions> = (
   messages: Message[],
   tools?: ToolDef[],
-  opts?: CallOptions,
+  opts?: Options,
 ) => Promise<AssistantMessage>;
-
-/** Typed model-layer failure; retryable is always explicit. */
-export class ModelError extends Error {
-  status?: number;
-  retryable: boolean;
-  constructor(message: string, options: { retryable: boolean; status?: number }) {
-    super(message);
-    this.name = "ModelError";
-    this.retryable = options.retryable;
-    if (options.status !== undefined) this.status = options.status;
-  }
-}
 
 const KNOWN_STOP_REASONS = new Set<StopReason>(["stop", "length", "tool_calls", "content_filter"]);
 
@@ -168,6 +170,7 @@ export function fromWire(stored: unknown[]): Message[] {
         out.stopReason = m.stopReason as StopReason;
       }
       if (typeof m.rawStopReason === "string") out.rawStopReason = m.rawStopReason;
+      if (isAnthropicContent(m.anthropicContent)) out.anthropicContent = m.anthropicContent;
       return out;
     }
     if (role === "tool") {
@@ -284,223 +287,7 @@ function toAssistant(m: WireReply, usage?: Usage, sanitize = true, finishReason?
   return out;
 }
 
-// --- retries, deadlines, and aborts -------------------------------------------
-const MAX_RETRY_DELAY_MS = 30_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
 const TERMINAL_GRACE_MS = 5000;
-const retryAfterStore = new WeakMap<ModelError, number>();
-
-function isRetryableStatus(status: number): boolean {
-  return status === 408 || status === 429 || (status >= 500 && status <= 599);
-}
-
-function retrySettings(opts: CallOptions): { maxRetries: number; baseDelayMs: number } {
-  const rawMax = opts.retry?.maxRetries;
-  const rawBase = opts.retry?.baseDelayMs;
-  const maxRetries = typeof rawMax === "number" && Number.isFinite(rawMax) ? Math.max(0, Math.floor(rawMax)) : 1;
-  const baseDelayMs = typeof rawBase === "number" && Number.isFinite(rawBase) ? Math.max(0, rawBase) : 300;
-  return { maxRetries, baseDelayMs };
-}
-
-function parseRetryAfter(header: string | null): number | undefined {
-  if (!header) return undefined;
-  const value = header.trim();
-  if (!value) return undefined;
-  let ms: number;
-  if (/^\d+(?:\.\d+)?$/.test(value)) {
-    ms = Number(value) * 1000;
-  } else {
-    const at = Date.parse(value);
-    if (Number.isNaN(at)) return undefined;
-    ms = at - Date.now();
-  }
-  if (!Number.isFinite(ms)) return undefined;
-  return Math.min(Math.max(0, ms), MAX_RETRY_DELAY_MS);
-}
-
-function retryDelay(attempt: number, opts: CallOptions, err: unknown): number {
-  if (err instanceof ModelError) {
-    const headerMs = retryAfterStore.get(err);
-    if (headerMs !== undefined) return headerMs;
-  }
-  const { baseDelayMs } = retrySettings(opts);
-  return Math.min(baseDelayMs * 2 ** attempt, MAX_RETRY_DELAY_MS);
-}
-
-function abortReason(signal: AbortSignal): Error {
-  const reason = (signal as { reason?: unknown }).reason;
-  if (reason && typeof reason === "object" && typeof (reason as { name?: unknown }).name === "string") {
-    return reason as Error;
-  }
-  return new DOMException("This operation was aborted", "AbortError");
-}
-
-function reasonFromSignal(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : abortReason(signal);
-}
-
-function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    promise.catch(() => {});
-    return Promise.reject(reasonFromSignal(signal));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      cleanup();
-      reject(reasonFromSignal(signal));
-    };
-    const cleanup = () => signal.removeEventListener("abort", onAbort);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => { cleanup(); resolve(value); },
-      (err) => { cleanup(); reject(err); },
-    );
-  });
-}
-
-function abortableSleep(ms: number, signal: AbortSignal | undefined, extraSignal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(abortReason(signal));
-  if (extraSignal?.aborted) {
-    const reason = extraSignal.reason;
-    return Promise.reject(reason instanceof Error ? reason : abortReason(extraSignal));
-  }
-  if (ms <= 0) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    const cleanup = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      extraSignal?.removeEventListener("abort", onExtraAbort);
-    };
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      cleanup();
-      reject(abortReason(signal!));
-    };
-    const onExtraAbort = () => {
-      cleanup();
-      const reason = extraSignal!.reason;
-      reject(reason instanceof Error ? reason : abortReason(extraSignal!));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    extraSignal?.addEventListener("abort", onExtraAbort, { once: true });
-  });
-}
-
-function forwardAbort(source: AbortSignal | undefined, controller: AbortController, reason?: () => unknown): () => void {
-  if (!source) return () => {};
-  const fire = () => {
-    if (!controller.signal.aborted) controller.abort(reason ? reason() : abortReason(source));
-  };
-  if (source.aborted) {
-    fire();
-    return () => {};
-  }
-  source.addEventListener("abort", fire, { once: true });
-  return () => source.removeEventListener("abort", fire);
-}
-
-function streamFailureMessage(err: unknown): string {
-  if (err instanceof Error && err.message) return err.message;
-  return String(err);
-}
-
-function errorMessageValue(error: unknown): string | undefined {
-  if (typeof error === "string") return error;
-  if (error && typeof error === "object") {
-    const e = error as Record<string, unknown>;
-    if (typeof e.message === "string") return e.message;
-    if (e.error !== undefined) {
-      const nested = errorMessageValue(e.error);
-      if (nested !== undefined) return nested;
-    }
-  }
-  return undefined;
-}
-
-function sseErrorMessage(error: unknown): string {
-  const extracted = errorMessageValue(error);
-  if (extracted !== undefined) return extracted;
-  try {
-    return JSON.stringify(error) ?? "Model stream error";
-  } catch {
-    return "Model stream error";
-  }
-}
-
-function httpErrorMessage(body: string): string {
-  let message: string | undefined;
-  try {
-    message = errorMessageValue(JSON.parse(body));
-  } catch {
-    // Plain or non-JSON bodies fall back to raw text below.
-  }
-  return (message ?? body).slice(0, 300);
-}
-
-function httpModelError(status: number, body: string, headers: Headers): ModelError {
-  const err = new ModelError(`Model API ${status}: ${httpErrorMessage(body)}`, {
-    retryable: isRetryableStatus(status),
-    status,
-  });
-  const retryAfter = parseRetryAfter(headers.get("retry-after"));
-  if (retryAfter !== undefined) retryAfterStore.set(err, retryAfter);
-  return err;
-}
-
-const TEMPORARY_SSE_MESSAGE =
-  /\boverload(?:ed|ing)?\b|\brate[\s_-]?limit(?:ed|ing|s)?\b|\btoo many requests\b|\btemporar(?:y|ily)[\s_-]+(?:unavailab\w*|not available)\b|\bservice[\s_-]+unavailable\b/i;
-
-function mentionsMalformedToolArgs(message: string): boolean {
-  const lower = message.toLowerCase();
-  const bad =
-    /\b(malformed|unreadable|invalid|unparseable|unparsable|corrupt|truncated|ill-formed)\b/.test(lower) ||
-    /\bnot\s+(?:valid|readable|parseable|parsable|a\s+json\s+object)\b/.test(lower) ||
-    /\b(?:unable to|could not|cannot|can't|failed to)\s+(?:be\s+)?(?:parse|read|decode|load|deserialize)/.test(lower) ||
-    /\b(?:parse|parsing|syntax|json)\s+error\b/.test(lower);
-  if (!bad) return false;
-  const toolArgs =
-    /\btool[\s_-]*(?:(?:call|use)[\s_-]*)?arguments?\b/.test(lower) ||
-    /\btool[\s_-]*args?\b/.test(lower);
-  const genericArgs = /\b(?:arguments?|args)\b/.test(lower) && /\b(?:tool|tool_calls?|function|call)\b/.test(lower);
-  return toolArgs || genericArgs;
-}
-
-function isRetryableSymbol(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const v = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
-  if (!v) return false;
-  return (
-    v.includes("overload") ||
-    v.includes("rate_limit") ||
-    v.includes("ratelimit") ||
-    v === "too_many_requests" ||
-    v.includes("temporarily_unavailable") ||
-    v.includes("temporary_unavailable")
-  );
-}
-
-function sseErrorRetryable(error: unknown): boolean {
-  const message = errorMessageValue(error) ?? "";
-  if (mentionsMalformedToolArgs(message)) return false;
-  if (TEMPORARY_SSE_MESSAGE.test(message)) return true;
-  const objects: Record<string, unknown>[] = [];
-  const add = (value: unknown) => {
-    if (value && typeof value === "object" && !Array.isArray(value)) objects.push(value as Record<string, unknown>);
-  };
-  add(error);
-  if (error && typeof error === "object") add((error as Record<string, unknown>).error);
-  for (const obj of objects) {
-    for (const field of [obj.status, obj.code]) {
-      if (typeof field === "number" && isRetryableStatus(field)) return true;
-      if (typeof field === "string" && /^\d{3}$/.test(field.trim()) && isRetryableStatus(Number(field.trim()))) return true;
-    }
-    if (isRetryableSymbol(obj.type) || isRetryableSymbol(obj.code)) return true;
-  }
-  return false;
-}
 
 /** Send the conversation, get the next assistant message. */
 export async function complete(messages: Message[], tools: ToolDef[] = [], opts: CallOptions = {}): Promise<AssistantMessage> {

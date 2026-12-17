@@ -2,7 +2,7 @@
 // Loading validates every message — a corrupt file must not poison the loop.
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { Message } from "./llm.js";
+import { isAnthropicContent, type Message } from "./llm.js";
 
 const FILE_VERSION = 1;
 
@@ -28,6 +28,7 @@ function isMessage(m: unknown): m is Message {
         !["stop", "length", "tool_calls", "content_filter", "unknown"].includes(msg.stopReason as string)
       ) return false;
       if (msg.rawStopReason !== undefined && typeof msg.rawStopReason !== "string") return false;
+      if (msg.anthropicContent !== undefined && !isAnthropicContent(msg.anthropicContent)) return false;
       if (msg.toolCalls === undefined) return true;
       return (
         Array.isArray(msg.toolCalls) &&

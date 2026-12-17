@@ -14,6 +14,8 @@ loop.ts   turn(): async generator — the agent loop
   ▼
 llm.ts    complete(): messages → next assistant message
   │         clean internal types, OpenAI wire format hidden inside
+├─ anthropic.ts       native Claude Messages adapter for the same loop
+├─ model-transport.ts  shared retries, error extraction, and cancellation
   ▼
 args.ts   shared tool-argument JSON-object test (loop parsing + wire replay)
 tools.ts  makeTools(workdir): read_file, write_file, list_dir, shell
@@ -24,6 +26,28 @@ session.ts  save/load conversations as validated JSON (.sessions/<name>.json)
 agent.ts    multi-agent: runAgent factory, recursive delegate_task, shared budgets
 agents.ts   example registry: network / explorer / action / research-lead
 ```
+
+### Anthropic Messages adapter
+
+The adapter lifts system instructions into the request's `system` field,
+maps tool schemas to `input_schema`, and groups consecutive results into a
+user message with `tool_result` blocks. The loop's `isError` flag maps to
+`is_error`. Malformed tool arguments are retained in history for inspection
+and replay as an empty input object.
+
+Streaming assembles content blocks by index and accumulates text, tool JSON,
+thinking, and signature fragments independently. It saves native blocks in
+`AssistantMessage.anthropicContent`. Anthropic replay preserves both signed
+thinking and redacted thinking blocks in their original order and uses the
+loop's tool IDs to keep results paired. OpenAI wire messages omit that field.
+An interrupted Anthropic stream without `message_stop` produces a retryable
+error. The transport retries only before emitting visible text.
+
+`cacheControl` sets the API's automatic cache breakpoint. Cache counters
+from `message_start` and cumulative `message_delta` usage are merged into the
+final usage event. The adapter supports client-defined tools via `ToolDef`.
+[Anthropic streaming protocol](https://platform.claude.com/docs/en/build-with-claude/streaming) ·
+[Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 
 Design choices:
 - **Messages are a discriminated union** (`llm.ts`), not loose objects — the
