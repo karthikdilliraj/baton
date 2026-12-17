@@ -28,6 +28,7 @@ function isMessage(m: unknown): m is Message {
         !["stop", "length", "tool_calls", "content_filter", "unknown"].includes(msg.stopReason as string)
       ) return false;
       if (msg.rawStopReason !== undefined && typeof msg.rawStopReason !== "string") return false;
+      if (msg.model !== undefined && typeof msg.model !== "string") return false;
       if (msg.anthropicContent !== undefined && !isAnthropicContent(msg.anthropicContent)) return false;
       if (msg.toolCalls === undefined) return true;
       return (

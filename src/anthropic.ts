@@ -8,8 +8,12 @@ import {
   retryDelay, retrySettings, sseErrorMessage, sseErrorRetryable, streamFailureMessage, withAbort,
 } from "./model-transport.js";
 
+export type AnthropicThinkingBlockBinding = {
+  prefix_mismatch_behavior: "drop_block" | "error";
+};
+
 export type AnthropicThinking =
-  | { type: "adaptive"; display?: "summarized" | "omitted" }
+  | { type: "adaptive"; display?: "summarized" | "omitted"; block_binding?: AnthropicThinkingBlockBinding }
   | { type: "enabled"; budget_tokens: number; display?: "summarized" | "omitted" }
   | { type: "disabled" };
 
@@ -24,6 +28,9 @@ export interface AnthropicCallOptions extends Pick<CallOptions,
 }
 
 type JsonObject = Record<string, unknown>;
+
+const DEFAULT_STREAM_MAX_TOKENS = 64_000;
+const DEFAULT_COMPLETE_MAX_TOKENS = 16_000;
 
 function object(value: unknown): JsonObject | undefined {
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : undefined;
@@ -46,20 +53,120 @@ function textFrom(blocks: readonly AnthropicContentBlock[]): string {
   return blocks.filter((block) => block.type === "text").map((block) => string(block.text)).join("");
 }
 
+function modelId(model: string): string {
+  const lower = model.toLowerCase();
+  const start = lower.lastIndexOf("claude-");
+  return start >= 0 ? lower.slice(start) : lower;
+}
+
+function anthropicModelOutputCap(model: string): number | undefined {
+  const id = modelId(model);
+  if (/^claude-opus-4(?:$|[@:]|-[01](?=$|[-@:])|-(?:20\d{6}|latest)(?=$|[-@:]))/.test(id)) return 32_000;
+  if (/^claude-3-5-(?:sonnet|haiku)/.test(id)) return 8_192;
+  if (/^claude-3-(?:opus|sonnet|haiku)/.test(id)) return 4_096;
+  if (/^claude-(?:2|instant)/.test(id)) return 4_096;
+  return undefined;
+}
+
+function defaultMaxTokens(model: string, streaming: boolean): number {
+  const preferred = streaming ? DEFAULT_STREAM_MAX_TOKENS : DEFAULT_COMPLETE_MAX_TOKENS;
+  const cap = anthropicModelOutputCap(model);
+  return cap === undefined ? preferred : Math.min(preferred, cap);
+}
+
+const FORCED_TOOL_CHOICE_REJECTED = [
+  "claude-fable-5-2", "claude-mythos-5-2", "claude-fable-5-1", "claude-mythos-5-1",
+  "claude-opus-5-5", "claude-sonnet-5-5",
+];
+
+function rejectsForcedToolChoice(model: string): boolean {
+  const id = modelId(model);
+  return FORCED_TOOL_CHOICE_REJECTED.some((name) =>
+    id === name || id.startsWith(`${name}-`) || id.startsWith(`${name}@`) || id.startsWith(`${name}:`));
+}
+
+function jsonEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((value, index) => jsonEqual(value, b[index]));
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = Object.keys(left);
+  if (keys.length !== Object.keys(right).length) return false;
+  return keys.every((key) => Object.hasOwn(right, key) && jsonEqual(left[key], right[key]));
+}
+
+function lastFallbackIndex(blocks: readonly AnthropicContentBlock[]): number {
+  let index = -1;
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i].type === "fallback") index = i;
+  }
+  return index;
+}
+
+function filterFallbackBlocks(blocks: readonly AnthropicContentBlock[]): readonly AnthropicContentBlock[] {
+  const finalFallback = lastFallbackIndex(blocks);
+  if (finalFallback < 0) return blocks;
+  return blocks.filter((block, index) => {
+    if (block.type === "fallback") return true;
+    if (index > finalFallback) return true;
+    if (block.type === "text") return true;
+    if (block.type === "thinking" || block.type === "redacted_thinking" || block.type === "connector_text") return false;
+    if (block.type === "tool_use") return false;
+    if (block.type === "server_tool_use") {
+      const id = string(block.id);
+      return id.length > 0 && blocks.some((other) => string(other.tool_use_id) === id);
+    }
+    return true;
+  });
+}
+
+function semanticInputMatches(block: AnthropicContentBlock, call: ToolCall): boolean {
+  const inspected = inspectToolArgs(call.args);
+  if (inspected.kind !== "object") return false;
+  const input = block.input === undefined ? {} : block.input;
+  return jsonEqual(inspected.value, input);
+}
+
+function matchesNativeProjection(
+  message: AssistantMessage,
+  blocks: readonly AnthropicContentBlock[],
+  calls: readonly ToolCall[],
+): boolean {
+  if (textFrom(blocks) !== (message.content ?? "")) return false;
+  const nativeCalls = blocks.filter((block) => block.type === "tool_use");
+  if (nativeCalls.length !== calls.length) return false;
+  return nativeCalls.every((block, index) => {
+    const call = calls[index];
+    return string(block.id) === call.id && string(block.name) === call.name && semanticInputMatches(block, call);
+  });
+}
+
 function replayAssistant(message: AssistantMessage): AnthropicContentBlock[] {
   const calls = message.toolCalls ?? [];
-  if (!message.content && !calls.length) return [];
-  const native = message.anthropicContent ?? [];
+  const raw = message.anthropicContent ?? [];
+  if (!message.content && !calls.length && !raw.length) return [];
+  const eligible = filterFallbackBlocks(raw);
+  const stoppedEarly = message.stopReason === "length" || message.stopReason === "content_filter";
+  const native = stoppedEarly
+    ? eligible.filter((block) => block.type !== "thinking" || !!string(block.signature))
+    : eligible;
+  if (matchesNativeProjection(message, native, calls)) return [...native];
   const keepText = textFrom(native) === (message.content ?? "");
   const content: AnthropicContentBlock[] = [];
   let callIndex = 0;
   for (const block of native) {
-    if (block.type === "thinking" && typeof block.signature === "string" && block.signature) {
+    if (block.type === "fallback") {
+      content.push(block);
+    } else if (block.type === "thinking" && typeof block.signature === "string" && block.signature) {
       content.push(block);
     } else if (block.type === "redacted_thinking" && typeof block.data === "string") {
       content.push(block);
-    } else if (block.type === "text" && keepText && string(block.text)) {
-      content.push(block);
+    } else if (block.type === "text") {
+      if (keepText && string(block.text)) content.push(block);
     } else if (block.type === "tool_use") {
       const call = calls[callIndex++];
       if (call) content.push(toolUse(call));
@@ -73,12 +180,41 @@ function replayAssistant(message: AssistantMessage): AnthropicContentBlock[] {
   return content;
 }
 
+function endsWithServerToolResult(content: readonly AnthropicContentBlock[]): boolean {
+  const last = content.at(-1);
+  if (!last) return false;
+  return last.type === "tool_result" || last.type.endsWith("_tool_result") || last.type.endsWith("_result");
+}
+
+function validateSystemPlacement(messages: ReadonlyArray<{ role: "user" | "assistant" | "system"; content: AnthropicContentBlock[] }>): void {
+  let i = 0;
+  while (i < messages.length) {
+    if (messages[i].role !== "system") { i++; continue; }
+    const start = i;
+    while (i < messages.length && messages[i].role === "system") i++;
+    const before = messages[start - 1];
+    const after = messages[i];
+    const followsTurn = !!before && (before.role === "user" || (before.role === "assistant" && endsWithServerToolResult(before.content)));
+    const precedesAssistant = !after || after.role === "assistant";
+    if (!followsTurn || !precedesAssistant) {
+      throw new ModelError(
+        "Anthropic mid-conversation system message must follow a user/tool-result turn (or an assistant ending in a server tool result) and precede an assistant or end the array",
+        { retryable: false },
+      );
+    }
+  }
+}
+
 function buildBody(history: Message[], tools: ToolDef[], opts: AnthropicCallOptions, model: string, streaming: boolean): JsonObject {
-  const messages: { role: "user" | "assistant"; content: AnthropicContentBlock[] }[] = [];
+  const messages: { role: "user" | "assistant" | "system"; content: AnthropicContentBlock[] }[] = [];
   const system: AnthropicContentBlock[] = [];
-  for (const message of history) {
+  let leadingSystem = 0;
+  while (leadingSystem < history.length && history[leadingSystem].role === "system") leadingSystem++;
+  for (const [index, message] of history.entries()) {
     if (message.role === "system") {
-      if (message.content) system.push(textBlock(message.content));
+      if (!message.content) continue;
+      if (index < leadingSystem) system.push(textBlock(message.content));
+      else messages.push({ role: "system", content: [textBlock(message.content)] });
     } else if (message.role === "assistant") {
       const content = replayAssistant(message);
       if (content.length) messages.push({ role: "assistant", content });
@@ -97,10 +233,18 @@ function buildBody(history: Message[], tools: ToolDef[], opts: AnthropicCallOpti
       messages.push({ role: "user", content: [textBlock(message.content)] });
     }
   }
-  const body: JsonObject = { ...opts.extraBody, model, max_tokens: opts.maxTokens ?? 4096, messages };
+  validateSystemPlacement(messages);
+  const body: JsonObject = {
+    ...opts.extraBody, model,
+    max_tokens: opts.maxTokens ?? defaultMaxTokens(model, streaming),
+    messages,
+  };
   if (system.length) body.system = system;
   if (tools.length) {
-    body.tools = tools.map(({ name, description, parameters }) => ({ name, description, input_schema: parameters }));
+    body.tools = tools.map(({ name, description, parameters, strict }) => ({
+      name, description, input_schema: parameters,
+      ...(strict !== undefined ? { strict } : {}),
+    }));
     if (opts.toolChoice) body.tool_choice = { type: opts.toolChoice === "required" ? "any" : opts.toolChoice };
   } else {
     delete body.tools;
@@ -121,7 +265,14 @@ const stopReasons: ReadonlyMap<string, StopReason> = new Map([
 function usageFrom(raw: JsonObject): Usage {
   const count = (field: string) => typeof raw[field] === "number" ? raw[field] : 0;
   const cached = count("cache_read_input_tokens");
-  return { input: count("input_tokens") + count("cache_creation_input_tokens") + cached, output: count("output_tokens"), cached };
+  const cacheWrite = typeof raw.cache_creation_input_tokens === "number" ? raw.cache_creation_input_tokens : undefined;
+  const usage: Usage = {
+    input: count("input_tokens") + count("cache_creation_input_tokens") + cached,
+    output: count("output_tokens"),
+    cached,
+  };
+  if (cacheWrite !== undefined) usage.cacheWrite = cacheWrite;
+  return usage;
 }
 
 function assistant(
@@ -130,6 +281,7 @@ function assistant(
   usage: JsonObject | undefined,
   sanitize: boolean,
   partialInputs: ReadonlyMap<number, string> = new Map(),
+  model?: string,
 ): AssistantMessage {
   const text = textFrom(blocks);
   const reply: AssistantMessage = {
@@ -137,8 +289,11 @@ function assistant(
     content: text ? (sanitize ? sanitizeAnswer(text) : text) : null,
     anthropicContent: blocks,
   };
+  if (model !== undefined) reply.model = model;
+  const finalFallback = lastFallbackIndex(blocks);
   for (const [index, block] of blocks.entries()) {
     if (block.type !== "tool_use") continue;
+    if (finalFallback >= 0 && index < finalFallback) continue;
     if (!string(block.id) || !string(block.name)) {
       throw new ModelError("Anthropic returned a tool call without an id or name", { retryable: false });
     }
@@ -203,7 +358,10 @@ function append(block: AnthropicContentBlock, field: string, value: unknown): vo
 }
 
 async function* streamReply(
-  body: ReadableStream<Uint8Array>, controller: AbortController, opts: AnthropicCallOptions,
+  body: ReadableStream<Uint8Array>,
+  controller: AbortController,
+  opts: AnthropicCallOptions,
+  model: string,
 ): AsyncGenerator<string, AssistantMessage> {
   const blocks: AnthropicContentBlock[] = [];
   const partialInputs = new Map<number, string>();
@@ -266,7 +424,7 @@ async function* streamReply(
       if (delta?.stop_reason != null) rawStop = delta.stop_reason;
       if (event.usage) usage = { ...usage, ...object(event.usage) };
     } else if (event.type === "message_stop" && started) {
-      return assistant(blocks, rawStop, usage, opts.sanitize === true, partialInputs);
+      return assistant(blocks, rawStop, usage, opts.sanitize === true, partialInputs, model);
     }
   }
   throw new ModelError("Anthropic stream ended before message_stop", { retryable: true });
@@ -277,14 +435,22 @@ async function* request(
 ): AsyncGenerator<string, AssistantMessage> {
   const model = opts.model ?? process.env.ANTHROPIC_MODEL;
   if (!model) throw new ModelError("Set ANTHROPIC_MODEL or pass an Anthropic model", { retryable: false });
+  if (tools.length && opts.toolChoice === "required" && rejectsForcedToolChoice(model)) {
+    throw new ModelError(
+      `Anthropic model ${model} rejects forced tool choice (tool_choice any/tool). Use toolChoice "auto" and request the tool in the prompt, or set strict: true for schema-valid arguments.`,
+      { retryable: false },
+    );
+  }
   const base = (opts.baseURL ?? process.env.ANTHROPIC_BASE_URL ?? "https://api.anthropic.com").replace(/\/+$/, "");
   const url = `${base.endsWith("/v1") ? base : `${base}/v1`}/messages`;
-  const apiKey = opts.apiKey ?? process.env.ANTHROPIC_API_KEY;
+  const apiKey = opts.apiKey || process.env.ANTHROPIC_API_KEY || "";
+  const authToken = apiKey ? "" : (process.env.ANTHROPIC_AUTH_TOKEN || "");
   const headers: Record<string, string> = {
     "content-type": "application/json",
     "anthropic-version": opts.apiVersion ?? process.env.ANTHROPIC_API_VERSION ?? "2026-10-21",
   };
   if (apiKey) headers["x-api-key"] = apiKey;
+  if (authToken) headers["authorization"] = `Bearer ${authToken}`;
   if (opts.beta?.length) headers["anthropic-beta"] = opts.beta.join(",");
   const body = buildBody(messages, tools, opts, model, streaming);
   const { maxRetries } = retrySettings(opts);
@@ -325,10 +491,10 @@ async function* request(
           if (!message || !isAnthropicContent(message.content)) {
             throw new ModelError("Anthropic returned an invalid message", { retryable: false });
           }
-          return assistant(message.content, message.stop_reason, object(message.usage), opts.sanitize === true);
+          return assistant(message.content, message.stop_reason, object(message.usage), opts.sanitize === true, new Map(), model);
         }
         if (!response.body) throw new ModelError("Anthropic stream has no body", { retryable: true });
-        const gen = streamReply(response.body, controller, opts);
+        const gen = streamReply(response.body, controller, opts, model);
         try {
           for (;;) {
             const next = await gen.next();

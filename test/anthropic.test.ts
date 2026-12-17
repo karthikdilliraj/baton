@@ -96,7 +96,7 @@ test("native complete sends Anthropic headers, system, tools, thinking and cache
   assert.equal(result.content, " result ");
   assert.equal(result.stopReason, "stop");
   assert.equal(result.rawStopReason, "end_turn");
-  assert.deepEqual(result.usage, { input: 21, output: 2, cached: 11 });
+  assert.deepEqual(result.usage, { input: 21, output: 2, cached: 11, cacheWrite: 3 });
   assert.deepEqual(result.anthropicContent?.slice(0, 2), [think, redacted]);
   const loop = turn(history, [], { call: fromComplete(client.complete), maxNudges: 0 });
   for await (const _ of loop) {}
@@ -146,7 +146,7 @@ test("streaming tool loop replays signed blocks and grouped results in native Me
     ] },
   ]);
   const reply = history[1] as AssistantMessage;
-  assert.deepEqual(reply.usage, { input: 48, output: 7, cached: 30 });
+  assert.deepEqual(reply.usage, { input: 48, output: 7, cached: 30, cacheWrite: 6 });
   assert.equal(reply.stopReason, "tool_calls");
   assert.equal(reply.toolCalls?.[0].args, '{"id":1}');
   const file = join(await mkdtemp(join(tmpdir(), "baton-anthropic-")), "session.json");

@@ -15,6 +15,7 @@ export interface Usage {
   input: number;
   output: number;
   cached: number;
+  cacheWrite?: number;
 }
 
 export type StopReason = "stop" | "length" | "tool_calls" | "content_filter" | "unknown";
@@ -38,6 +39,7 @@ export type Message =
       usage?: Usage;
       stopReason?: StopReason;
       rawStopReason?: string;
+      model?: string;
       anthropicContent?: AnthropicContentBlock[];
     }
   | { role: "tool"; toolCallId: string; content: string; summary?: string; toolName?: string; isError?: boolean };
@@ -49,6 +51,7 @@ export interface ToolDef {
   name: string;
   description: string;
   parameters: Record<string, unknown>; // JSON Schema
+  strict?: boolean;
 }
 
 /** Thinking/reasoning request fields, per provider format. */
@@ -96,7 +99,8 @@ function stopFields(raw: unknown): { stopReason?: StopReason; rawStopReason?: st
 function resolveConfig(opts: CallOptions = {}): { url: string; key: string; model: string } {
   const base = (opts.baseURL ?? process.env.OPENAI_BASE_URL ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const key = opts.apiKey ?? process.env.OPENAI_API_KEY ?? process.env.ALIBABA_TOKEN_PLAN_API_KEY ?? "";
-  const model = opts.model ?? process.env.AGENT_MODEL ?? "gpt-4o-mini";
+  const override = opts.extraBody?.model;
+  const model = typeof override === "string" ? override : opts.model ?? process.env.AGENT_MODEL ?? "gpt-4o-mini";
   return { url: `${base}/chat/completions`, key, model };
 }
 
@@ -105,10 +109,9 @@ function wireToolArgs(raw: string): string {
   return inspectToolArgs(raw).kind === "object" ? raw : "{}";
 }
 
-/** Convert our messages to the API shape. Empty assistant replies are omitted
- * (Ollama rejects content:null with no tool calls). Thinking is replayed in
- * the field it arrived in. Internal-only fields never leak to the wire. */
-export function toWire(m: Message): Record<string, unknown> | null {
+/** Convert messages to API shape; empty replies are omitted and generic
+ * thinking replays only for a known matching target model. */
+export function toWire(m: Message, targetModel?: string): Record<string, unknown> | null {
   if (m.role === "assistant") {
     const hasContent = !!m.content && m.content.trim().length > 0;
     const hasCalls = !!m.toolCalls?.length;
@@ -121,7 +124,9 @@ export function toWire(m: Message): Record<string, unknown> | null {
         function: { name: c.name, arguments: wireToolArgs(c.args) },
       }));
     }
-    if (m.thinking) wire[m.thinkingField ?? "reasoning_content"] = m.thinking;
+    if (m.thinking && m.model && targetModel && m.model === targetModel) {
+      wire[m.thinkingField ?? "reasoning_content"] = m.thinking;
+    }
     return wire;
   }
   if (m.role === "tool") {
@@ -170,6 +175,7 @@ export function fromWire(stored: unknown[]): Message[] {
         out.stopReason = m.stopReason as StopReason;
       }
       if (typeof m.rawStopReason === "string") out.rawStopReason = m.rawStopReason;
+      if (typeof m.model === "string") out.model = m.model;
       if (isAnthropicContent(m.anthropicContent)) out.anthropicContent = m.anthropicContent;
       return out;
     }
@@ -224,7 +230,7 @@ function thinkingFields(t: ThinkingOptions): Record<string, unknown> {
 function buildBody(messages: Message[], tools: ToolDef[], opts: CallOptions, model: string, stream: boolean): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model,
-    messages: messages.map(toWire).filter((m): m is Record<string, unknown> => m !== null),
+    messages: messages.map((m) => toWire(m, model)).filter((m): m is Record<string, unknown> => m !== null),
   };
   if (tools.length) {
     body.tools = tools.map((t) => ({ type: "function", function: t }));
@@ -240,6 +246,7 @@ function buildBody(messages: Message[], tools: ToolDef[], opts: CallOptions, mod
     body.stream_options = { include_usage: true };
   }
   if (opts.extraBody) Object.assign(body, opts.extraBody);
+  body.model = model;
   return body;
 }
 
@@ -265,12 +272,13 @@ interface WireReply {
   reasoning?: string;
 }
 
-function toAssistant(m: WireReply, usage?: Usage, sanitize = true, finishReason?: unknown): AssistantMessage {
+function toAssistant(m: WireReply, usage: Usage | undefined, sanitize: boolean, finishReason: unknown, model: string): AssistantMessage {
   const rawContent = typeof m.content === "string" ? m.content : null;
   const content = sanitize ? (rawContent ? sanitizeAnswer(rawContent) : null) : rawContent;
   const out: AssistantMessage = {
     role: "assistant",
     content,
+    model,
     toolCalls: m.tool_calls?.map((c) => ({
       id: typeof c.id === "string" ? c.id : "",
       name: c.function?.name ?? "",
@@ -292,14 +300,14 @@ const TERMINAL_GRACE_MS = 5000;
 /** Send the conversation, get the next assistant message. */
 export async function complete(messages: Message[], tools: ToolDef[] = [], opts: CallOptions = {}): Promise<AssistantMessage> {
   const { url, key, model } = resolveConfig(opts);
-  const body = buildBody(messages, tools, opts, model, false);
+  const payload = JSON.stringify(buildBody(messages, tools, opts, model, false));
   const retry = retrySettings(opts);
   const sanitize = opts.sanitize !== false;
   const timeoutMs = opts.timeoutMs ?? 180_000;
 
   for (let attempt = 0; ; attempt++) {
     if (opts.signal?.aborted) throw abortReason(opts.signal);
-    opts.onRequest?.(body);
+    opts.onRequest?.(JSON.parse(payload));
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     if (Number.isFinite(timeoutMs)) {
@@ -322,7 +330,7 @@ export async function complete(messages: Message[], tools: ToolDef[] = [], opts:
           fetch(url, {
             method: "POST",
             headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
-            body: JSON.stringify(body),
+            body: payload,
             signal: controller.signal,
           }),
           controller.signal,
@@ -354,7 +362,7 @@ export async function complete(messages: Message[], tools: ToolDef[] = [], opts:
       const choice = data.choices?.[0];
       const m = choice?.message;
       if (!m) throw new ModelError("Model API returned no message", { retryable: false });
-      return toAssistant(m, parseUsage(data.usage), sanitize, choice?.finish_reason);
+      return toAssistant(m, parseUsage(data.usage), sanitize, choice?.finish_reason, model);
     } catch (err) {
       failure = err;
     } finally {
@@ -406,7 +414,7 @@ interface StreamChunk {
  */
 export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: CallOptions = {}): AsyncGenerator<string, AssistantMessage> {
   const { url, key, model } = resolveConfig(opts);
-  const body = buildBody(messages, tools, opts, model, true);
+  const payload = JSON.stringify(buildBody(messages, tools, opts, model, true));
   const retry = retrySettings(opts);
   const sanitize = opts.sanitize !== false;
   const idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
@@ -434,7 +442,7 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
         throw reason instanceof ModelError ? reason : new ModelError(`Model stream timed out after ${totalTimeoutMs}ms`, { retryable: false });
       }
 
-      opts.onRequest?.(body);
+      opts.onRequest?.(JSON.parse(payload));
       const controller = new AbortController();
       let idleTimer: ReturnType<typeof setTimeout> | undefined;
       let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -490,7 +498,7 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
             fetch(url, {
               method: "POST",
               headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
-              body: JSON.stringify(body),
+              body: payload,
               signal: controller.signal,
             }),
             controller.signal,
@@ -680,6 +688,7 @@ export async function* stream(messages: Message[], tools: ToolDef[] = [], opts: 
       const out: AssistantMessage = {
         role: "assistant",
         content: sanitize ? (rawContent ? sanitizeAnswer(rawContent) : null) : rawContent,
+        model,
         toolCalls: calls.length ? calls : undefined,
       };
       if (thinking) { out.thinking = thinking; out.thinkingField = thinkingField; }

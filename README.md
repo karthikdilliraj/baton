@@ -66,20 +66,81 @@ for await (const ev of turn(history, [], { call: claude.stream })) {
 
 Pass `fromComplete(claude.complete)` as `call` for a non-streaming turn. The
 client uses `model`, `apiKey`, and `baseURL` options or their environment
-equivalents. It defaults to `https://api.anthropic.com/v1/messages`, API version
-`2026-10-21`, and `maxTokens: 4096`. Use `apiVersion` or
-`ANTHROPIC_API_VERSION` to select another version. `beta` takes optional beta
-header values. `retry`, `timeoutMs`, `idleTimeoutMs`, `signal`, and `onRequest`
-work with the native client. Claude text is kept as emitted unless you set
-`sanitize: true`.
+equivalents. Credential precedence is the `apiKey` option, then
+`ANTHROPIC_API_KEY` (sent as `x-api-key`), then `ANTHROPIC_AUTH_TOKEN` (sent as
+`Authorization: Bearer` when no key is available). Headers never appear in
+`onRequest` bodies. It defaults to `https://api.anthropic.com/v1/messages` and
+API version `2026-10-21`. `maxTokens` defaults to `64000` for streaming and
+`16000` for complete; known lower legacy caps are respected by default (for
+example Claude Opus 4.1 caps at 32000, older Claude 3.5 at 8192). Set
+`maxTokens` explicitly for models or gateways with smaller caps, or when you
+need a different budget. Use `apiVersion` or `ANTHROPIC_API_VERSION` to select
+another version. `beta` takes optional beta header values. `retry`,
+`timeoutMs`, `idleTimeoutMs`, `signal`, and `onRequest` work with the native
+client. Claude text is kept as emitted unless you set `sanitize: true`.
+
+Tool definitions may set `strict: true`; the native client sends it as the
+top-level Anthropic tool `strict` flag, which validates argument shape without
+forcing a call. When `strict` is unset, other clients keep their existing wire
+shape (OpenAI-compatible tools serialize `strict` under `function` only when
+set). `toolChoice: "required"` maps to Anthropic `tool_choice: {type: "any"}`
+on models that support forcing. Claude Opus 5.5, Sonnet 5.5, Fable/Mythos 5.1
+and 5.2 reject forced tool choice; Baton raises a clear non-retryable
+`ModelError` before dispatch. Use `toolChoice: "auto"` and say in the prompt
+when the tool applies.
 
 Baton groups client tool results into Claude's `tool_result` blocks and
-persists signed and redacted thinking blocks in sessions for replay. Text
-deltas include only visible answer text. `usage.input` includes cache reads,
-cache writes, and uncached input, and `usage.cached` counts cache reads.
+persists signed and redacted thinking blocks in sessions for replay. Exact
+unchanged replies replay their original native blocks, including unknown block
+types; edited text or tools rebuild the blocks while repairing invalid tool
+inputs and normalized IDs. Server-side fallback markers are kept in order with
+all text blocks; before the final marker, thinking, redacted thinking,
+connector text, client tool calls, and unpaired server tool uses are discarded
+on replay and abandoned client calls are filtered from the canonical reply.
+Raw received blocks stay inspectable in `anthropicContent`. Refusal stop
+reasons map to `stopReason: "content_filter"`; the loop never runs refused tool
+calls and appends flagged tool results before continuing. Text deltas include
+only visible answer text. `usage.input` includes cache reads, cache writes, and
+uncached input, `usage.cached` counts cache reads, and optional
+`usage.cacheWrite` reports `cache_creation_input_tokens` when present (absent
+stays absent for complete and streamed cumulative usage).
+
+Mid-conversation system messages are supported on Claude Fable/Mythos 5.x,
+Opus 5.5/5/4.8, Sonnet 5.5, and Haiku 5.5 (not Sonnet 5 or older). Baton keeps
+only leading system instructions in top-level `system` and emits later `role:
+"system"` history entries in place. A content-bearing notice must follow a
+user turn (including a complete `tool_result` batch) or an assistant ending in
+a server tool result, and must precede an assistant or end the array; invalid
+placement throws instead of reordering turns. For older models, put all
+instructions before the first user turn in the leading system prompt.
+
+For preserved-thinking prefix checks, keep requests append-only and opt into
+binding controls explicitly:
+
+```ts
+const claude = createAnthropicClient({
+  model: "claude-opus-5-5",
+  thinking: { type: "adaptive", block_binding: { prefix_mismatch_behavior: "drop_block" } },
+  beta: ["thinking-binding-controls-2026-08-01"],
+});
+for await (const ev of turn(history, tools, {
+  call: claude.stream,
+  prepareMessages: (messages) => messages.slice(),
+})) {
+  if (ev.kind === "done") console.log(ev.text);
+}
+```
+
+`prepareMessages` disables built-in trimming so old tool results keep their
+prefix; use `drop_block` only when you expect trimming, compaction, or tooling
+changes (including the tool-free synthesis request at the tool budget).
 [Claude Messages API](https://platform.claude.com/docs/en/api/http/messages) ·
 [Extended thinking](https://platform.claude.com/docs/en/build-with-claude/extended-thinking) ·
-[Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+[Prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) ·
+[Mid-conversation system messages](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) ·
+[Refusals and fallback](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback) ·
+[Strict tool use](https://platform.claude.com/docs/en/agents-and-tools/tool-use/strict-tool-use) ·
+[Sonnet 5.5 changes](https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5)
 
 ## Use as a library
 
@@ -227,15 +288,15 @@ the CLI, `--max-model-calls N` creates one shared budget per top-level turn.
 
 | Option | Default | Behavior |
 | --- | --- | --- |
-| `baseURL`, `apiKey`, `model`, `maxTokens`, `thinking`, `dataRetention`, `toolChoice`, `extraBody` | env / unset | Existing endpoint, thinking, routing, and escape-hatch fields. |
+| `baseURL`, `apiKey`, `model`, `maxTokens`, `thinking`, `dataRetention`, `toolChoice`, `extraBody` | env / unset | Existing endpoint, thinking, routing, and escape-hatch fields. On Anthropic, `maxTokens` defaults to 64k streaming / 16k complete (legacy caps respected). API version `2026-10-21` rejects `temperature`, `top_p`, and `top_k`, including values sent through `extraBody`; remove them or pin `apiVersion: "2023-06-01"` where a model/gateway still needs them. |
 | `signal` | none | Cancels a call or turn; user cancellation is never retried. |
 | `sanitize` | `true` | Strips prose tool calls (` ```tool_call ``` `, `<tool_call>…`) and trims; `false` returns raw text exactly and preserves textual-only tool calls. |
 | `retry` | `{ maxRetries: 1, baseDelayMs: 300 }` | Exponential backoff for HTTP 408/429/5xx, network failures, and temporary SSE errors. `Retry-After` (delta seconds or HTTP date) is honored and capped at 30 s; waits abort with `signal`. |
 | `timeoutMs` | complete: `180000`; stream: none | For streaming this is a **total** timeout only when supplied; streams otherwise have no total limit. |
 | `idleTimeoutMs` | `300000` | Streaming only: resets on every received chunk; a silent stream fails with a retryable `ModelError`. After `finish_reason`, a bounded terminal grace (up to 5 s, capped by this value if shorter) still collects usage and `[DONE]`. |
-| `onRequest` | none | Receives the final request `body` (no credentials) before dispatch. |
+| `onRequest` | none | Receives a copy of the final request body before dispatch. Credentials stay in the headers. |
 
-New model results carry optional `stopReason` (`"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`, `"unknown"`) and `rawStopReason` (the provider's original string). Neither is sent back in `toWire`; sessions preserve them. Failures use `ModelError` with optional `status` and explicit `retryable`. SSE tool-call fragments assemble by `index`, then by `id` (unseen starts, seen resumes), else append to the latest call; missing ids get unique generated ones. Streams accept `finish_reason` or `[DONE]` individually, process a final line without a newline, and flush `TextDecoder`. An SSE error chunk always fails even after text (temporary overload/rate-limit errors remain retryable only before text is yielded, per v0.3.1). On `finish_reason`, streams open a bounded grace window for trailing usage/`[DONE]` and recover the completed reply on silence or transport failure after the terminal marker.
+New model results carry optional `stopReason` (`"stop"`, `"length"`, `"tool_calls"`, `"content_filter"`, `"unknown"`), `rawStopReason` (the provider's original string), and `model` (the request model). None is sent back in `toWire`; sessions, `fromWire`, and `toWire`'s optional target model preserve provenance: generic `thinking`/`thinkingField` replay only when the assistant model and target model are both known and equal. Native Anthropic thinking stays in `anthropicContent` and never appears on OpenAI wire messages. Failures use `ModelError` with optional `status` and explicit `retryable`. SSE tool-call fragments assemble by `index`, then by `id` (unseen starts, seen resumes), else append to the latest call; missing ids get unique generated ones. Streams accept `finish_reason` or `[DONE]` individually, process a final line without a newline, and flush `TextDecoder`. An SSE error chunk always fails even after text (temporary overload/rate-limit errors remain retryable only before text is yielded, per v0.3.1). On `finish_reason`, streams open a bounded grace window for trailing usage/`[DONE]` and recover the completed reply on silence or transport failure after the terminal marker.
 
 `TurnOptions` (plus legacy `turn(history, tools, maxSteps, call)`):
 
@@ -244,11 +305,11 @@ New model results carry optional `stopReason` (`"stop"`, `"length"`, `"tool_call
 | `maxSteps` | `10` | Model round-trips; `Infinity` removes the step cap. |
 | `maxToolCalls` | `25` | Tool-call cap per turn; `Infinity` removes the cap. When reached, one more tool-free model request synthesizes the final answer (`done.exhaustedBudget` is `tool_calls`); the shared `modelBudget` still applies. |
 | `maxNudges` | `2` | Announcement follow-ups; `0` disables nudging. |
-| `prepareMessages` | none | `(history: readonly Message[]) => Message[] \| Promise<Message[]>` runs before every model request, including final synthesis, and replaces built-in trimming; the hook's result is sent without mutating `history`. |
+| `prepareMessages` | none | `(history: readonly Message[]) => Message[] \| Promise<Message[]>` runs before every model request, including final synthesis, and replaces built-in trimming; the hook's result is sent without mutating `history`. For append-only runs return a copy such as `history.slice()` so older tool results are not trimmed; tool-free synthesis still changes the `tools` prefix. |
 | `validateArgs` | none | `(tool: ToolDef, args) => Record<string, unknown>` validates/normalizes parsed arguments; throwing produces a flagged error result and skips `run`. Normalized args are dispatched, summarized, and used for parallel vetoes. |
 | `call`, `signal`, `modelBudget` | defaults | Existing injectable model, cancellation, and shared tree-wide call budget. |
 
-Loop events are now: `delta`, `message` (every model reply before tools), `say`, `call` (`callId`, `name`, `args`), `result` (`callId`, `name`, `output`, `isError`, optional `details`), `usage`, `done`. Tools receive `run(args, ctx)` with optional `ToolContext` (`{ callId, signal }`), and may return a string, `ToolOutput` (`{ text, isError?, details? }`; `details` is event-only), or legacy `StructuredToolResult` (`{ status, report }`, still JSON in model history). Provider tool-call IDs are preserved and duplicates/missing IDs are uniquified per reply while keeping call/result history paired. On `stopReason: "length"`, all tool calls in that reply are refused with flagged results asking for a resend; the turn continues.
+Loop events are now: `delta`, `message` (every model reply before tools), `say`, `call` (`callId`, `name`, `args`), `result` (`callId`, `name`, `output`, `isError`, optional `details`), `usage`, `done`. Tools receive `run(args, ctx)` with optional `ToolContext` (`{ callId, signal }`), and may return a string, `ToolOutput` (`{ text, isError?, details? }`; `details` is event-only), or legacy `StructuredToolResult` (`{ status, report }`, still JSON in model history). Provider tool-call IDs are preserved and duplicates/missing IDs are uniquified per reply while keeping call/result history paired. On `stopReason: "length"`, all tool calls in that reply are refused with flagged results asking for a resend; the turn continues. On `stopReason: "content_filter"` (including Anthropic `refusal`), tool calls never run: each gets paired `call`/flagged `result` events and a flagged tool message with tool ID metadata and provider-safety-filter text, then the loop continues.
 
 **Changed observables in v0.3:** streaming uses an idle timeout (300 s default, reset per chunk) and applies `timeoutMs` only as an optional caller-supplied total timeout (complete keeps its 180 s default); and parallel `result` events are now emitted as each tool finishes (finish order), while tool results in model history remain ordered by tool-call order.
 
@@ -260,6 +321,19 @@ Loop events are now: `delta`, `message` (every model reply before tools), `say`,
 - **Temporary SSE errors** — SSE `error` chunks are retryable when they carry numeric HTTP-equivalent `code`/`status` 408/429/5xx, a clear overloaded/rate-limit symbolic `type`/`code` (`overloaded_error`, `rate_limit_exceeded`, ...), or a message identifying overload, rate limiting, too many requests, or temporary unavailability. Generic `server_error`/`api_error` alone is not enough; malformed or unreadable tool-argument errors stay nonretryable even with generic or numeric markers. The exact server message is preserved, and automatic retries remain limited to before any text delta is yielded.
 - **Tool message metadata** — committed `role: "tool"` messages carry optional `toolName` and boolean `isError` for every outcome (successes, `ToolOutput` errors, throws, unknown tools, cut-off/truncated calls, budget refusals). Both fields are omitted from `toWire`, preserved through session save/load and `fromWire` for internally stored history, and optional in older sessions.
 - **Resuming failed turns** — a retryable `ModelError` thrown after partial streamed text leaves no partial assistant message in `history`; retrying `turn()` on the same history without a new user message sends identical wire messages. The README example shows a UI discarding partial output before retrying; failures after a committed tool batch are also resumable on the same history.
+
+## Handover 3 changes (v0.3.2)
+
+- **Reasoning provenance** — assistant messages record their request `model` in OpenAI-compatible and native Anthropic complete/stream. `toWire(message, targetModel?)` replays generic thinking only when both model IDs are known and equal; legacy unknown-model messages omit it. `model` is persisted by sessions and `fromWire`, and omitted from all wire payloads. Native thinking remains in `anthropicContent`; the native adapter applies Anthropic's own replay rules.
+- **Exact native replay and fallback** — unchanged native replies replay original blocks (including unknown types) when canonical text and tool calls match semantically; changed text/tools rebuild through the existing logic, preserving repaired inputs and normalized IDs, and never restoring stripped synthesis calls. Fallback markers keep their positions and all text blocks; before the final marker, discarded thinking/redacted/connector blocks, client tool calls, and unpaired server tool uses are removed on replay, and pre-fallback client calls are excluded from the canonical reply. Raw received blocks remain in `anthropicContent`.
+- **System placement** — leading system messages stay in top-level `system`; later system messages stay in place as `role: "system"` messages. Content-bearing notices must follow a user/tool-result batch (or an assistant ending in a server tool result) and precede an assistant or end the array; Baton throws on invalid placement instead of reordering. Older models that do not support mid-conversation system messages need all instructions in the leading system prompt.
+- **Refusals** — the shared loop treats `content_filter` alongside `length`: refused calls are never executed, paired flagged errors carry tool ID metadata and provider-safety-filter text, and the loop continues. Length wording and behavior are unchanged.
+- **Anthropic token defaults** — `maxTokens` defaults to `64000` streaming and `16000` complete, capped for known legacy models such as Claude Opus 4.1 (`32000`) and Claude 3.5 (`8192`). Explicit `maxTokens` always wins; set it for models/gateways with smaller limits.
+- **Forced choice and strict tools** — `required` still maps to `any` on supported models; known rejecting models (Opus 5.5, Sonnet 5.5, Fable/Mythos 5.1/5.2) fail early with guidance to use `auto` plus a prompt. `ToolDef.strict` serializes as Anthropic's top-level tool `strict` flag and leaves unset wire shapes unchanged.
+- **Thinking binding controls** — adaptive thinking accepts optional `block_binding: {prefix_mismatch_behavior: "drop_block" | "error"}`, passed through untouched; pair it with beta `thinking-binding-controls-2026-08-01`. Prefix checks compare system, tools, and earlier messages, so Baton's trimming, compaction, tooling changes, and tool-free synthesis can invalidate thinking: keep `prepareMessages: (history) => history.slice()` for append-only runs and opt into `drop_block` explicitly when mutations are expected. Append-only history does not make a tool-budget synthesis transition append-only because `tools` becomes empty.
+- **Anthropic credentials** — `apiKey` option, then `ANTHROPIC_API_KEY` (`x-api-key`), then `ANTHROPIC_AUTH_TOKEN` (`Authorization: Bearer`). Credentials stay in headers and never in bodies or `onRequest`.
+- **Usage** — optional `Usage.cacheWrite` mirrors `cache_creation_input_tokens` when present; absent stays absent. `usage.input` continues to include cache writes and reads, and `usage.cached` counts reads.
+- **SDK provenance and protocol limits** — no native SDK adapter or runtime dependency was added, and no silent provider switch occurs; generic same-model replay and native fallback rules stay separate. See [prefix checks](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks) and the [2026-10-21 migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21) for sampling-parameter and thinking-binding details.
 
 ## CLI reference
 

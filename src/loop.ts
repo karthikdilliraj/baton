@@ -347,7 +347,7 @@ export async function* turn(
 
     if (reply.content && !streamed) yield { kind: "say", text: reply.content };
 
-    if (reply.stopReason === "length") {
+    if (reply.stopReason === "length" || reply.stopReason === "content_filter") {
       const truncated = reply.toolCalls.map((tc) => {
         const parsed = parseArgs(tc.args);
         return { tc, args: typeof parsed === "string" ? {} : parsed };
@@ -355,8 +355,12 @@ export async function* turn(
       for (const p of truncated) {
         yield { kind: "call", callId: p.tc.id, name: p.tc.name, args: p.args };
       }
+      const refused = reply.stopReason === "content_filter";
+      const reason = reply.rawStopReason ?? reply.stopReason;
       for (const p of truncated) {
-        const output = `Error: the model reply was truncated (finish_reason=length), so tool call "${p.tc.name}" was not executed. Please resend the complete tool call.`;
+        const output = refused
+          ? `Error: the model reply was refused by the provider safety filter (${reason}), so tool call "${p.tc.name}" (${p.tc.id}) was not executed. Respond with a safe alternative.`
+          : `Error: the model reply was truncated (finish_reason=length), so tool call "${p.tc.name}" was not executed. Please resend the complete tool call.`;
         yield { kind: "result", callId: p.tc.id, name: p.tc.name, output, isError: true };
         history.push({ role: "tool", toolCallId: p.tc.id, content: output, summary: firstLine(output), toolName: p.tc.name, isError: true });
       }

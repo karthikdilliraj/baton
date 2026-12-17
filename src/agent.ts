@@ -261,6 +261,8 @@ export async function runAgentResult(
   const parentInvocationId = ctx.parentInvocationId ?? "root";
   const startedAt = Date.now();
   const usage: Usage = { input: 0, output: 0, cached: 0 };
+  let cacheWrite: number | undefined;
+  const usageSnapshot = (): Usage => cacheWrite === undefined ? { ...usage } : { ...usage, cacheWrite };
   emitObserver(ctx.observer, {
     phase: "start",
     invocationId,
@@ -268,7 +270,7 @@ export async function runAgentResult(
     agent: spec.name,
     elapsedMs: 0,
     status: "running",
-    usage: { ...usage },
+    usage: usageSnapshot(),
   });
 
   let status: DelegateStatus = "completed";
@@ -353,6 +355,7 @@ export async function runAgentResult(
         usage.input += ev.usage.input;
         usage.output += ev.usage.output;
         usage.cached += ev.usage.cached;
+        if (ev.usage.cacheWrite !== undefined) cacheWrite = (cacheWrite ?? 0) + ev.usage.cacheWrite;
       }
       ctx.onEvent?.(path, ev);
     }
@@ -386,7 +389,7 @@ export async function runAgentResult(
       agent: spec.name,
       elapsedMs: Date.now() - startedAt,
       status,
-      usage: { ...usage },
+      usage: usageSnapshot(),
     });
   }
 }

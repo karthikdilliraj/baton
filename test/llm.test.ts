@@ -69,12 +69,12 @@ test("thinking is replayed in its original field; empty replies are dropped", as
   const calls = stubFetch(() => ok({ role: "assistant", content: "ok" }));
   const history: Message[] = [
     { role: "system", content: "sys" },
-    { role: "assistant", content: "thinking out loud", toolCalls: [{ id: "c1", name: "t", args: "{}" }], thinking: "hmm", thinkingField: "reasoning_content" },
+    { role: "assistant", content: "thinking out loud", model: "gpt-4o-mini", toolCalls: [{ id: "c1", name: "t", args: "{}" }], thinking: "hmm", thinkingField: "reasoning_content" },
     { role: "tool", toolCallId: "c1", content: "result", summary: "one-line" },
     { role: "assistant", content: null }, // empty → must be omitted
     { role: "user", content: "next" },
   ];
-  await complete(history, [], { baseURL: "http://stub/v1", apiKey: "k" });
+  await complete(history, [], { baseURL: "http://stub/v1", apiKey: "k", model: "gpt-4o-mini" });
   const sent = calls[0].body.messages as Array<Record<string, unknown>>;
   assert.equal(sent.length, 4); // empty assistant dropped
   assert.equal(sent[1].reasoning_content, "hmm");
@@ -147,9 +147,9 @@ test("fromWire rebuilds caller-stored history (wire shape) and validates", () =>
   const a = history[2];
   assert.equal(a.role === "assistant" && a.thinking, "hmm");
   assert.equal(a.role === "assistant" && a.toolCalls?.[0].args, '{"a":1}');
-  // round-trip back to wire
+  // legacy assistant has no model provenance, so generic thinking is not replayed
   const wire = history.map(toWire).filter(Boolean);
-  assert.equal((wire[2] as Record<string, unknown>).reasoning_content, "hmm");
+  assert.equal((wire[2] as Record<string, unknown>).reasoning_content, undefined);
   assert.throws(() => fromWire([{ role: "wizard", content: "x" }]), /unknown role/);
   assert.throws(() => fromWire([{ role: "tool", content: "x" }]), /tool_call_id/);
 });

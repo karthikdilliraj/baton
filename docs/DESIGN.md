@@ -395,3 +395,122 @@ child share no history, and siblings never talk directly.
   clear partial output before retrying. Failures after a committed tool batch
   leave the assistant tool-call message and tool results in place and resend
   the identical failed request history on retry. The README shows the pattern.
+
+## v0.3.2 handover 3
+
+### Reasoning provenance and replay boundaries
+
+- **Assistant `model`** — OpenAI-compatible `complete`/`stream` and native
+  Anthropic complete/stream store the request model on each assistant reply.
+  Session validation, `saveSession`/`loadSession`, and `fromWire` preserve it;
+  `toWire` never emits it (or any native `anthropicContent`) on OpenAI wire
+  payloads. `toWire(message, targetModel?)` replays generic
+  `thinking`/`thinkingField` only when both model IDs are non-empty and equal;
+  legacy messages without `model` omit reasoning. Each OpenAI-compatible
+  request passes its target through an explicit map callback.
+- **Native thinking is separate** — Anthropic thinking stays in
+  `anthropicContent` and follows Anthropic's own model/prefix rules; native
+  replay does not gate on Baton's generic provenance check. Generic thinking
+  is never reconstructed into Anthropic thinking blocks, and native blocks are
+  never sent to OpenAI-compatible endpoints.
+- **Exact replay** — `replayAssistant` filters fallback boundaries, then checks
+  canonical `content` and `toolCalls` against native projections: text must
+  match and every `tool_use` must match ID, name, and semantic object input
+  (parsed JSON equality, so formatting/key order alone is not an edit). On a
+  match the original blocks and order are replayed, preserving unknown native
+  block types and opaque signatures. Mismatches (edited text, changed tools,
+  normalized duplicate IDs, malformed inputs, deleted synthesis calls) use the
+  existing rebuild path: signed/redacted blocks remain, fallback markers stay in
+  order, text is updated, and tool inputs/IDs come from canonical calls so
+  repaired inputs (`{}`) and normalized IDs remain protocol-valid. Stripped
+  synthesis tool calls are never restored because native `tool_use` count
+  mismatches canonical calls.
+- **Server-side fallback** — one native fallback response can contain multiple
+  `fallback` markers. Replay keeps every `fallback` marker in its original
+  position and keeps all `text` blocks on both sides. Before the final marker it
+  discards `thinking`, `redacted_thinking`, `connector_text`, client
+  `tool_use`, and `server_tool_use` without a matching result (`tool_use_id`);
+  paired server tool uses and results are kept, and every block after the final
+  marker is kept. `assistant()` also builds canonical `toolCalls` only from
+  `tool_use` blocks after the final marker so abandoned pre-fallback calls never
+  execute. Raw received blocks remain untouched in `anthropicContent` for
+  inspection; this is filtering at replay, not a separate fallback engine.
+- **Tests** cover same/different/legacy unknown models, whole OpenAI
+  complete/stream requests, session/fromWire persistence, exact unknown-block
+  replay, edited rebuild, synthesis stripping, and fallback with stale/live
+  client calls and opaque thinking on both sides.
+
+### Mid-conversation system messages
+
+- Leading system messages (initial contiguous `role: "system"` entries) map to
+  Anthropic top-level `system`. Any later system entry is emitted in-place as a
+  `role: "system"` message after the surrounding turns rather than being moved
+  into top-level `system` or reordered.
+- Content-bearing notices are validated against the protocol placement rule:
+  they must follow a `user` turn (including a complete `tool_result` batch) or
+  an assistant turn ending in a server tool result, and must precede an
+  assistant turn or end the message array. Consecutive system messages are
+  validated as one group. Misplaced notices throw a non-retryable `ModelError`
+  before dispatch instead of silently rewriting earlier turns.
+- Supported models: Claude Fable/Mythos 5.2/5.1/5, Opus 5.5/5/4.8, Sonnet 5.5,
+  and Haiku 5.5; not Claude Sonnet 5 or older. Older models must receive all
+  instructions in the leading top-level system prompt. See
+  https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
+
+### Refusal handling and Anthropic defaults
+
+- The shared loop handles `stopReason: "content_filter"` alongside `"length"`.
+  For refusals, every tool call in the reply is announced with paired `call`
+  and flagged `result` events; none executes. History receives flagged tool
+  messages with `toolCallId`, `toolName`, `isError: true`, and
+  provider-safety-filter text naming the tool, then the loop continues. Length
+  refusal wording and behavior are unchanged. Anthropic `refusal` maps to
+  `content_filter` via the existing stop-reason table.
+- Anthropic `max_tokens` defaults are 64,000 for streaming and 16,000 for
+  complete. Known legacy output caps are respected by clamping the default:
+  Opus 4.1 and Opus 4 snapshots/aliases 32,000; Claude 3.5 Sonnet/Haiku 8,192;
+  Claude 3 Opus/Sonnet/Haiku and Claude 2/instant 4,096. Explicit `maxTokens`
+  bypasses the clamp; callers must size it for custom models/gateways with
+  smaller caps.
+- Forced tool choice keeps `required -> {type:"any"}` on supported models.
+  Models known to reject forcing (Opus 5.5, Sonnet 5.5, Fable/Mythos 5.1/5.2)
+  fail early with a non-retryable guidance error before fetch; use
+  `toolChoice: "auto"` with prompt wording.
+- `ToolDef.strict?: boolean` serializes as Anthropic's top-level tool `strict`
+  flag when defined (`true` or `false`), validating argument shape rather than
+  forcing a call. When unset no `strict` key is emitted; OpenAI-compatible
+  function serialization stays unchanged when unset and forwards `strict`
+  under `function` only when explicitly set. See
+  https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5
+
+### Thinking binding, auth, usage
+
+- `AnthropicThinking` adaptive accepts
+  `block_binding?: { prefix_mismatch_behavior: "drop_block" | "error" }` and
+  passes it through untouched. Pair it with beta
+  `thinking-binding-controls-2026-08-01`; Baton never injects `drop_block`.
+  Prefix checks cover `system`, `tools`, and earlier messages. Baton's default
+  trimming (`trimToolResults`), compaction (`compactHistory`), tool-list
+  changes, and final tool-free synthesis can all invalidate the prefix:
+  append-only callers should use `prepareMessages: (history) => history.slice()`
+  (which disables built-in trimming) with stable system/tools, and opt into
+  `drop_block` explicitly when mutations are expected. Append-only history is
+  distinct from a tool-budget transition: synthesis sends `tools = []`, changing
+  the tools prefix. See
+  https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+- Anthropic credentials: explicit `apiKey`, then `ANTHROPIC_API_KEY`
+  (`x-api-key`), then `ANTHROPIC_AUTH_TOKEN` (`Authorization: Bearer`).
+  Credentials live only in headers and never enter the body or `onRequest`.
+- `Usage.cacheWrite?: number` mirrors `cache_creation_input_tokens` when the
+  numeric field is present (absent stays absent). `usage.input` still totals
+  uncached + cache creation + cache reads; `usage.cached` counts reads.
+  Streamed cumulative `message_delta` usage overwrites prior counts as before.
+- API version `2026-10-21` rejects `temperature`, `top_p`, and `top_k` (even
+  default values), including values placed in `extraBody`; omit them or pin
+  `apiVersion: "2023-06-01"` for models/gateways that still need them. See
+  https://platform.claude.com/docs/en/api/migration-2026-10-21
+- No runtime dependencies, native SDK adapter, or silent provider switch were
+  added. Tests include a multi-turn fake Anthropic server with parallel client
+  tools, signed thinking, fallback filtering, a correctly placed
+  mid-conversation notice, stop-status/grouping checks, abandoned-call checks,
+  session/fromWire persistence, and a separate edited-reply rebuild case.
